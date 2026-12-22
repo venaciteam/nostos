@@ -31,7 +31,7 @@ use crate::maj::{self, Resultat};
 use crate::moteur::{GardeFou, Moteur, Motif, Vue, trouver};
 use crate::profils::{self, Lecture, Place, Reglages};
 use crate::textes::{self, Message};
-use crate::{demarrage, large};
+use crate::{demarrage, large, notification};
 
 const CLASSE: PCWSTR = w!("Nostos.Icone");
 
@@ -43,6 +43,7 @@ const MSG_RELIRE: u32 = WM_APP + 4;
 /// Envoyé par un second lancement de Nostos : ouvrir les réglages.
 const MSG_OUVRIR: u32 = WM_APP + 5;
 const MSG_REMETTRE_ICONE: u32 = WM_APP + 6;
+const MSG_MESSAGE_PERDU: u32 = WM_APP + 7;
 
 /// Icône choisie au clavier (`NIN_SELECT | NINF_KEY`).
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
@@ -126,6 +127,9 @@ struct Etat {
     maj: Option<Box<velopack::UpdateInfo>>,
     maj_prete: bool,
     icone: HICON,
+    /// Image des messages de secours.
+    image: HICON,
+    dernier_message: Option<Message>,
     aspect: Option<Aspect>,
     bulle: String,
     message_barre: u32,
@@ -190,6 +194,7 @@ pub fn lancer(lancement: Lancement) {
     let prudent = temoin().exists();
     let _ = std::fs::create_dir_all(profils::dossier());
     let _ = std::fs::write(temoin(), b"");
+    notification::inscrire();
     noter(format!(
         "lancement de {}{}{}{}{}",
         textes::version(),
@@ -246,6 +251,8 @@ pub fn lancer(lancement: Lancement) {
                 maj: None,
                 maj_prete: false,
                 icone: HICON::default(),
+                image: charger_icone(1, SM_CXICON),
+                dernier_message: None,
                 aspect: None,
                 bulle: String::new(),
                 message_barre,
@@ -261,10 +268,10 @@ pub fn lancer(lancement: Lancement) {
                 minuterie(e, MIN_MAJ, PREMIERE_MAJ);
             }
             if lancement.apres_maj {
-                notifier(e, &textes::mis_a_jour());
+                notifier(e, textes::mis_a_jour());
             }
             if illisibles {
-                notifier(e, &textes::reglages_illisibles());
+                notifier(e, textes::reglages_illisibles());
             }
         });
         if premier_lancement {
@@ -280,7 +287,11 @@ pub fn lancer(lancement: Lancement) {
     // Quelle que soit la façon de fermer : l'icône part, et l'écoute de l'audio
     // s'arrête.
     if let Some(e) = ETAT.with(|e| e.borrow_mut().take()) {
-        let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &donnees_icone(&e)) };
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &donnees_icone(&e));
+            let _ = DestroyIcon(e.icone);
+            let _ = DestroyIcon(e.image);
+        }
     }
     let _ = std::fs::remove_file(temoin());
     noter("fermeture");
@@ -298,6 +309,12 @@ unsafe extern "system" fn procedure(fenetre: HWND, msg: u32, wparam: WPARAM, lpa
             if matches!((lparam.0 & 0xFFFF) as u32, NIN_SELECT | NIN_KEYSELECT | WM_CONTEXTMENU) {
                 ouvrir_menu(fenetre);
             }
+        }
+        MSG_MESSAGE_PERDU => {
+            avec_etat(|e| {
+                noter("notification perdue par Windows");
+                secourir_message(e);
+            });
         }
         MSG_MAJ => {
             // La réponse voyage dans le message, sous forme de pointeur.
@@ -371,7 +388,7 @@ fn ouvrir_audio(e: &mut Etat) {
             e.essais_audio += 1;
             if e.essais_audio == ESSAIS_AUDIO {
                 noter(format!("audio indisponible : {erreur}"));
-                notifier(e, &textes::audio_indisponible());
+                notifier(e, textes::audio_indisponible());
             }
             let delai = if e.essais_audio < ESSAIS_AUDIO { NOUVEL_ESSAI_AUDIO } else { NOUVEL_ESSAI_AUDIO * 30 };
             minuterie(e, MIN_AUDIO, delai);
@@ -441,7 +458,7 @@ fn examiner(e: &mut Etat) {
                     noter(format!("{motif:?} : {place} → {nom} : {refus}"));
                     if !e.refus_signale && !appareil_parti(audio, action.place, &action.id, refus) {
                         e.refus_signale = true;
-                        notifier(e, &textes::refus_de_windows());
+                        notifier(e, textes::refus_de_windows());
                         chercher_maj(e);
                     }
                     break;
@@ -454,12 +471,12 @@ fn examiner(e: &mut Etat) {
             && e.garde_fou.noter(maintenant);
         if bras_de_fer {
             noter("pause : un autre logiciel change sans cesse les appareils");
-            notifier(e, &textes::bras_de_fer());
+            notifier(e, textes::bras_de_fer());
         } else if let Some(place) = decision.annules.first()
             && e.derniere_annulation.is_none_or(|t| maintenant.duration_since(t) > ENTRE_DEUX_ANNULATIONS)
         {
             e.derniere_annulation = Some(maintenant);
-            notifier(e, &textes::changement_annule(*place, &profil.nom));
+            notifier(e, textes::changement_annule(*place, &profil.nom));
         }
     }
 
@@ -510,7 +527,7 @@ fn signaler_absents(e: &mut Etat) {
     }
     noter(format!("en attente de : {}", noms.join(", ")));
     if e.reglages.messages {
-        notifier(e, &textes::appareils_absents(&noms));
+        notifier(e, textes::appareils_absents(&noms));
     }
 }
 
@@ -564,13 +581,13 @@ fn reponse_maj(e: &mut Etat, resultat: Resultat) {
     match resultat {
         Resultat::AJour => {
             if demandee {
-                notifier(e, &textes::a_jour());
+                notifier(e, textes::a_jour());
             }
         }
         Resultat::Disponible(info) => {
             let version = maj::version(&info);
             if e.maj.as_ref().is_none_or(|m| maj::version(m) != version) {
-                notifier(e, &textes::maj_disponible(&version));
+                notifier(e, textes::maj_disponible(&version));
             }
             e.maj = Some(info);
         }
@@ -582,7 +599,7 @@ fn reponse_maj(e: &mut Etat, resultat: Resultat) {
         Resultat::Echec(erreur) => {
             noter(format!("mise à jour : {erreur}"));
             if demandee {
-                notifier(e, &textes::maj_impossible());
+                notifier(e, textes::maj_impossible());
             }
         }
     }
@@ -715,18 +732,33 @@ fn rafraichir(e: &mut Etat) {
     let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
 }
 
-/// Message discret en bas à droite : sans son, et tu en mode « Ne pas déranger ».
-fn notifier(e: &Etat, m: &Message) {
+/// Message discret en bas à droite, sans son, gardé dans le centre de
+/// notifications (directement là en mode « Ne pas déranger »).
+fn notifier(e: &mut Etat, m: Message) {
+    let adresse = e.fenetre.0 as isize;
+    let envoi = notification::envoyer(&m, move || poster(adresse, MSG_MESSAGE_PERDU, 0));
+    noter(format!("message : {}", m.titre));
+    e.dernier_message = Some(m);
+    if let Err(erreur) = envoi {
+        noter(format!("notification refusée : {erreur}"));
+        secourir_message(e);
+    }
+}
+
+/// Windows a refusé la notification : le message passe par l'icône. Il s'affiche
+/// alors sans rester dans l'historique.
+fn secourir_message(e: &mut Etat) {
+    let Some(m) = e.dernier_message.take() else { return };
     let mut d = donnees_icone(e);
     d.uFlags = NIF_INFO;
     d.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
-    d.hBalloonIcon = charger_icone(1, SM_CXICON);
+    // L'image reste chargée jusqu'à la fermeture : Windows la lit après avoir
+    // rendu la main. Effacée trop tôt, le message disparaît sans erreur.
+    d.hBalloonIcon = e.image;
     copier(&mut d.szInfoTitle, &m.titre);
     copier(&mut d.szInfo, &m.texte);
-    unsafe {
-        let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
-        let _ = DestroyIcon(d.hBalloonIcon);
-    }
+    let envoye = unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) }.as_bool();
+    noter(format!("message de secours {}", if envoye { "envoyé" } else { "refusé" }));
 }
 
 // ---------------------------------------------------------------------------

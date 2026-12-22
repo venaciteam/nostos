@@ -78,25 +78,28 @@ pub fn raccourcir(texte: &str, max: usize) -> String {
 
 // Messages.
 pub struct Message {
+    /// Un message remplace le précédent du même sujet.
+    pub sujet: &'static str,
     pub titre: String,
     pub texte: String,
 }
 
-fn message(titre: &str, texte: impl Into<String>) -> Message {
-    Message { titre: titre.into(), texte: texte.into() }
+fn message(sujet: &'static str, titre: &str, texte: impl Into<String>) -> Message {
+    Message { sujet, titre: titre.into(), texte: texte.into() }
 }
 
 pub fn appareils_absents(noms: &[String]) -> Message {
     let liste = noms.iter().map(|n| raccourcir(n, 60)).collect::<Vec<_>>().join("\n");
     if noms.len() == 1 {
-        message("Appareil audio non détecté", format!("{liste}\nLe réglage sera remis à son retour."))
+        message("absent", "Appareil audio non détecté", format!("{liste}\nLe réglage sera remis à son retour."))
     } else {
-        message("Appareils audio non détectés", format!("{liste}\nLes réglages seront remis à leur retour."))
+        message("absent", "Appareils audio non détectés", format!("{liste}\nLes réglages seront remis à leur retour."))
     }
 }
 
 pub fn changement_annule(place_changee: Place, profil: &str) -> Message {
     message(
+        "annule",
         "Changement annulé par le mode forcé",
         format!(
             "{} : l'appareil du profil « {} » a été remis. Pour en changer, choisir un autre profil ou couper le mode forcé.",
@@ -108,6 +111,7 @@ pub fn changement_annule(place_changee: Place, profil: &str) -> Message {
 
 pub fn bras_de_fer() -> Message {
     message(
+        "pause",
         "Nostos se met en pause 2 minutes",
         "Un autre logiciel change sans cesse les appareils audio. Vérifier qu'un seul outil s'en occupe.",
     )
@@ -115,33 +119,35 @@ pub fn bras_de_fer() -> Message {
 
 pub fn refus_de_windows() -> Message {
     message(
+        "refus",
         "Windows a refusé le réglage audio",
         "Une mise à jour de Windows a pu changer son fonctionnement. Nostos cherche une version réparée.",
     )
 }
 
 pub fn audio_indisponible() -> Message {
-    message("Audio de Windows indisponible", "Nostos n'arrive pas à lire les appareils audio. Nouvel essai dans quelques minutes.")
+    message("audio", "Audio de Windows indisponible", "Nostos n'arrive pas à lire les appareils audio. Nouvel essai dans quelques minutes.")
 }
 
 pub fn mis_a_jour() -> Message {
-    message("Nostos a été mis à jour", format!("Version {VERSION} installée."))
+    message("maj", "Nostos a été mis à jour", format!("Version {VERSION} installée."))
 }
 
 pub fn a_jour() -> Message {
-    message("Nostos est à jour", format!("Version {VERSION}."))
+    message("maj", "Nostos est à jour", format!("Version {VERSION}."))
 }
 
 pub fn maj_disponible(version: &str) -> Message {
-    message("Mise à jour disponible", format!("La version {version} peut être installée depuis le menu de l'icône."))
+    message("maj", "Mise à jour disponible", format!("La version {version} peut être installée depuis le menu de l'icône."))
 }
 
 pub fn maj_impossible() -> Message {
-    message("Mise à jour impossible", "Vérifier la connexion à Internet, puis réessayer depuis le menu de l'icône.")
+    message("maj", "Mise à jour impossible", "Vérifier la connexion à Internet, puis réessayer depuis le menu de l'icône.")
 }
 
 pub fn reglages_illisibles() -> Message {
     message(
+        "reglages",
         "Réglages illisibles",
         "Le fichier de réglages était abîmé. Il a été mis de côté et les profils sont à refaire.",
     )

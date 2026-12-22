@@ -17,6 +17,7 @@ mod fenetre;
 mod journal;
 mod maj;
 mod moteur;
+mod notification;
 mod profils;
 mod textes;
 
@@ -52,7 +53,10 @@ fn main() {
         // La fenêtre de réglages n'installe rien : l'icône, elle, est ouverte.
         .set_auto_apply_on_startup(!reglages)
         .on_after_install_fast_callback(|_| demarrage::regler(true))
-        .on_before_uninstall_fast_callback(|_| demarrage::regler(false))
+        .on_before_uninstall_fast_callback(|_| {
+            demarrage::regler(false);
+            notification::desinscrire();
+        })
         .on_restarted(|_| relance_par_maj = true)
         .run();
 
