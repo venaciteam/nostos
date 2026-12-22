@@ -1,0 +1,3 @@
+[target.x86_64-pc-windows-msvc]
+# Bibliothèques C de Windows liées dans le programme : rien à installer à part.
+rustflags = ["-C", "target-feature=+crt-static"]

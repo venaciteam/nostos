@@ -1,0 +1,296 @@
+// Fenêtre de réglages. Tout changement est enregistré aussitôt ; s'il touche le
+// profil actif, l'icône l'applique dans la foulée.
+
+import { Button, ComboBox, LineEdit, Palette, ScrollView, Switch } from "std-widgets.slint";
+
+// Pour les aperçus hors écran, dans les deux thèmes.
+export { Palette }
+
+export struct Choix {
+    titre: string,
+    aide: string,
+    options: [string],
+    rang: int,
+    absent: bool,
+}
+
+export struct LigneProfil {
+    nom: string,
+    actif: bool,
+    force: bool,
+}
+
+component Titre inherits Text {
+    font-size: 15px;
+    font-weight: 600;
+    color: Palette.foreground;
+}
+
+component Aide inherits Text {
+    font-size: 12px;
+    color: Palette.foreground;
+    opacity: 0.7;
+    wrap: word-wrap;
+}
+
+component Carte inherits Rectangle {
+    background: Palette.alternate-background;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Palette.foreground.with-alpha(0.09);
+}
+
+component Interrupteur inherits HorizontalLayout {
+    in property <string> titre;
+    in property <string> aide;
+    in property <bool> coche;
+    callback change(bool);
+    spacing: 16px;
+    VerticalLayout {
+        horizontal-stretch: 1;
+        alignment: center;
+        spacing: 2px;
+        Text { text: root.titre; font-size: 13px; color: Palette.foreground; wrap: word-wrap; }
+        if root.aide != "": Aide { text: root.aide; }
+    }
+    VerticalLayout {
+        alignment: center;
+        bouton := Switch {
+            accessible-label: root.titre;
+            checked: root.coche;
+            toggled => { root.change(self.checked); }
+        }
+    }
+    // Un changement venu du menu de l'icône doit se voir même après un clic ici.
+    changed coche => { bouton.checked = root.coche; }
+}
+
+export component FenetreReglages inherits Window {
+    title: "Réglages de Nostos";
+    icon: @image-url("../assets/logo/nostos-256.png");
+    preferred-width: 820px;
+    preferred-height: 640px;
+    min-width: 680px;
+    min-height: 460px;
+    background: Palette.background;
+    default-font-family: "Segoe UI";
+
+    in property <[LigneProfil]> profils;
+    in property <int> choisi;
+    in property <[Choix]> choix;
+    in-out property <string> nom;
+    in property <bool> force;
+    in property <bool> demarrage;
+    in property <bool> messages;
+    in property <bool> mises-a-jour;
+    in property <string> version;
+    in property <string> erreur;
+
+    callback choisir-profil(int);
+    callback nouveau-profil();
+    callback utiliser-profil();
+    callback supprimer-profil();
+    callback renommer(string);
+    callback choisir-appareil(int, int);
+    callback reprendre-windows();
+    callback regler-force(bool);
+    callback regler-demarrage(bool);
+    callback regler-messages(bool);
+    callback regler-mises-a-jour(bool);
+
+    property <bool> confirmer: false;
+    property <bool> choisi-actif: root.choisi >= 0 && root.choisi < root.profils.length && root.profils[root.choisi].actif;
+    changed choisi => { root.confirmer = false; }
+
+    HorizontalLayout {
+        // Les profils.
+        Rectangle {
+            width: 220px;
+            background: Palette.alternate-background;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+                Titre { text: "Profils"; }
+                ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        alignment: start;
+                        spacing: 4px;
+                        for p[i] in root.profils: ligne := Rectangle {
+                            height: 44px;
+                            border-radius: 6px;
+                            background: i == root.choisi ? Palette.selection-background.with-alpha(0.22)
+                                : zone.has-hover ? Palette.foreground.with-alpha(0.06) : transparent;
+                            border-width: touche.has-focus ? 2px : 0px;
+                            border-color: Palette.accent-background;
+                            accessible-role: button;
+                            accessible-label: p.nom + (p.actif ? ", profil utilisé" : "");
+                            accessible-action-default => { root.choisir-profil(i); }
+                            touche := FocusScope {
+                                key-pressed(e) => {
+                                    if (e.text == Key.Return || e.text == Key.Space) {
+                                        root.choisir-profil(i);
+                                        return accept;
+                                    }
+                                    return reject;
+                                }
+                            }
+                            zone := TouchArea {
+                                clicked => { root.choisir-profil(i); }
+                            }
+                            VerticalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                alignment: center;
+                                Text {
+                                    text: p.nom;
+                                    font-size: 13px;
+                                    font-weight: p.actif ? 600 : 400;
+                                    color: Palette.foreground;
+                                    overflow: elide;
+                                }
+                                if p.actif || p.force: Text {
+                                    text: p.actif && p.force ? "Utilisé · forcé" : p.actif ? "Utilisé" : "Forcé";
+                                    font-size: 11px;
+                                    color: Palette.foreground;
+                                    opacity: 0.7;
+                                }
+                            }
+                        }
+                    }
+                }
+                Button { text: "Nouveau profil"; clicked => { root.nouveau-profil(); } }
+            }
+        }
+
+        // Le profil choisi et les réglages généraux.
+        ScrollView {
+            horizontal-stretch: 1;
+            VerticalLayout {
+                padding: 20px;
+                spacing: 16px;
+                alignment: start;
+
+                if root.erreur != "": Carte {
+                    VerticalLayout {
+                        padding: 12px;
+                        Text { text: root.erreur; color: Palette.foreground; wrap: word-wrap; }
+                    }
+                }
+
+                if root.profils.length == 0: Aide {
+                    text: "Un profil retient les appareils audio à remettre en place. Le bouton « Nouveau profil » en crée un à partir des réglages actuels de Windows.";
+                }
+
+                if root.profils.length > 0: VerticalLayout {
+                    spacing: 16px;
+                    HorizontalLayout {
+                        spacing: 12px;
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            placeholder-text: "Nom du profil";
+                            accessible-label: "Nom du profil";
+                            text <=> root.nom;
+                            edited(t) => { root.renommer(t); }
+                        }
+                        if !root.choisi-actif: Button {
+                            text: "Utiliser ce profil";
+                            primary: true;
+                            clicked => { root.utiliser-profil(); }
+                        }
+                    }
+
+                    Carte {
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 14px;
+                            for c[i] in root.choix: HorizontalLayout {
+                                spacing: 16px;
+                                VerticalLayout {
+                                    width: 210px;
+                                    alignment: center;
+                                    spacing: 2px;
+                                    Text { text: c.titre; font-size: 13px; color: Palette.foreground; }
+                                    Aide { text: c.absent ? "Non détecté : il sera remis à son retour." : c.aide; }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    ComboBox {
+                                        accessible-label: c.titre;
+                                        model: c.options;
+                                        current-index: c.rang;
+                                        selected => { root.choisir-appareil(i, self.current-index); }
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                alignment: end;
+                                Button {
+                                    text: "Reprendre les réglages actuels de Windows";
+                                    clicked => { root.reprendre-windows(); }
+                                }
+                            }
+                        }
+                    }
+
+                    Carte {
+                        VerticalLayout {
+                            padding: 16px;
+                            Interrupteur {
+                                titre: "Mode forcé";
+                                aide: "Rien ne change tant que ce profil est utilisé, même depuis les réglages de Windows. Sans lui, un changement fait à la main est respecté jusqu'au prochain démarrage ou au retour d'un appareil.";
+                                coche: root.force;
+                                change(v) => { root.regler-force(v); }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 8px;
+                        if root.confirmer: Button { text: "Annuler"; clicked => { root.confirmer = false; } }
+                        Button {
+                            text: root.confirmer ? "Confirmer la suppression" : "Supprimer ce profil";
+                            clicked => {
+                                if (root.confirmer) {
+                                    root.confirmer = false;
+                                    root.supprimer-profil();
+                                } else {
+                                    root.confirmer = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Titre { text: "Général"; }
+                Carte {
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 14px;
+                        Interrupteur {
+                            titre: "Lancer avec Windows";
+                            aide: "Nécessaire pour remettre le profil à chaque démarrage.";
+                            coche: root.demarrage;
+                            change(v) => { root.regler-demarrage(v); }
+                        }
+                        Interrupteur {
+                            titre: "Prévenir quand un appareil manque";
+                            aide: "Un message sans son, en bas à droite de l'écran.";
+                            coche: root.messages;
+                            change(v) => { root.regler-messages(v); }
+                        }
+                        Interrupteur {
+                            titre: "Installer les mises à jour automatiquement";
+                            aide: "Une mise à jour de Windows peut empêcher Nostos de fonctionner : la réparation arrive ainsi toute seule.";
+                            coche: root.mises-a-jour;
+                            change(v) => { root.regler-mises-a-jour(v); }
+                        }
+                    }
+                }
+                Aide { text: root.version; }
+            }
+        }
+    }
+}

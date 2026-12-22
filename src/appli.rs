@@ -1,0 +1,890 @@
+//! L'icône près de l'horloge : son menu, ses messages, et la surveillance de
+//! l'audio. Rien ne tourne en boucle : Nostos dort jusqu'à ce que Windows le
+//! prévienne d'un changement.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_LARGE_ICON, NIIF_NOSOUND, NIIF_RESPECT_QUIET_TIME,
+    NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DispatchMessageW,
+    FindWindowW, GetCursorPos, GetMessageW, HICON, HMENU, IMAGE_ICON, KillTimer, LR_DEFAULTCOLOR, LoadImageW,
+    MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PBT_APMRESUMEAUTOMATIC, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXICON, SM_CXSMICON, SYSTEM_METRICS_INDEX,
+    SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_NULL,
+    WM_POWERBROADCAST, WM_TIMER, WNDCLASSW,
+};
+use windows::core::{PCSTR, PCWSTR, w};
+
+use crate::audio::{Audio, Nouvelle, Refus};
+use crate::journal::noter;
+use crate::maj::{self, Resultat};
+use crate::moteur::{GardeFou, Moteur, Motif, Vue, trouver};
+use crate::profils::{self, Lecture, Place, Reglages};
+use crate::textes::{self, Message};
+use crate::{demarrage, large};
+
+const CLASSE: PCWSTR = w!("Nostos.Icone");
+
+const MSG_ICONE: u32 = WM_APP + 1;
+const MSG_AUDIO: u32 = WM_APP + 2;
+const MSG_MAJ: u32 = WM_APP + 3;
+/// Envoyé par la fenêtre de réglages après un changement.
+const MSG_RELIRE: u32 = WM_APP + 4;
+/// Envoyé par un second lancement de Nostos : ouvrir les réglages.
+const MSG_OUVRIR: u32 = WM_APP + 5;
+const MSG_REMETTRE_ICONE: u32 = WM_APP + 6;
+
+/// Icône choisie au clavier (`NIN_SELECT | NINF_KEY`).
+const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
+
+const MIN_EXAMEN: usize = 1;
+const MIN_ABSENTS: usize = 2;
+const MIN_MAJ: usize = 3;
+const MIN_AUDIO: usize = 4;
+const MIN_TEMOIN: usize = 5;
+
+/// Attente après la dernière nouvelle de Windows : un appareil branché en
+/// envoie plusieurs d'affilée.
+const REPOS: Duration = Duration::from_millis(600);
+/// Au-delà, l'examen a lieu même si les nouvelles continuent.
+const REPOS_MAX: Duration = Duration::from_millis(2500);
+/// Un changement d'appareil par défaut qui suit un branchement d'aussi près
+/// vient de Windows, pas de la personne.
+const GRACE: Duration = Duration::from_secs(3);
+/// À l'ouverture de session, les appareils arrivent en désordre : tout
+/// changement est attribué à Windows pendant ce temps.
+const OUVERTURE: Duration = Duration::from_secs(60);
+/// Délai avant de signaler un appareil absent, au lancement puis en cours de route.
+const ABSENTS_AU_LANCEMENT: Duration = Duration::from_secs(20);
+const ABSENTS_ENSUITE: Duration = Duration::from_secs(6);
+const PREMIERE_MAJ: Duration = Duration::from_secs(90);
+const RYTHME_MAJ: Duration = Duration::from_secs(12 * 3600);
+/// Fenêtre de réglages ouverte au moment d'installer : nouvel essai plus tard.
+const MAJ_REPORTEE: Duration = Duration::from_secs(600);
+/// Au-delà, le démarrage est considéré comme réussi.
+const TEMOIN: Duration = Duration::from_secs(15);
+const NOUVEL_ESSAI_AUDIO: Duration = Duration::from_secs(10);
+const ESSAIS_AUDIO: u32 = 30;
+const ENTRE_DEUX_ANNULATIONS: Duration = Duration::from_secs(30);
+
+const CMD_REMETTRE: usize = 1;
+const CMD_FORCE: usize = 2;
+const CMD_REGLAGES: usize = 3;
+const CMD_DEMARRAGE: usize = 4;
+const CMD_MAJ: usize = 5;
+const CMD_QUITTER: usize = 6;
+const CMD_PROFIL: usize = 100;
+
+/// Façon dont Nostos a été lancé.
+#[derive(Clone, Copy, Default)]
+pub struct Lancement {
+    pub ouverture_de_session: bool,
+    pub apres_maj: bool,
+    /// Tout est décidé et noté, rien n'est changé dans Windows.
+    pub a_blanc: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Aspect {
+    Normal,
+    Attente,
+    Force,
+}
+
+struct Etat {
+    fenetre: HWND,
+    lancement: Lancement,
+    lance_a: Instant,
+    reglages: Reglages,
+    audio: Option<Audio>,
+    essais_audio: u32,
+    moteur: Moteur,
+    garde_fou: GardeFou,
+    /// Motif du prochain examen, s'il est imposé.
+    motif_impose: Option<Motif>,
+    premiere_nouvelle: Option<Instant>,
+    dernier_branchement: Option<Instant>,
+    branchement_a_voir: bool,
+    absents: Vec<Place>,
+    absents_signales: Vec<Place>,
+    derniere_annulation: Option<Instant>,
+    refus_signale: bool,
+    /// Le lancement précédent s'est arrêté net : la mise à jour passe avant l'audio.
+    prudent: bool,
+    recherche_en_cours: bool,
+    recherche_demandee: bool,
+    maj: Option<Box<velopack::UpdateInfo>>,
+    maj_prete: bool,
+    icone: HICON,
+    aspect: Option<Aspect>,
+    bulle: String,
+    message_barre: u32,
+}
+
+thread_local! {
+    static ETAT: RefCell<Option<Etat>> = const { RefCell::new(None) };
+}
+
+/// Accès à l'état. Sans effet s'il est déjà tenu : Windows peut rappeler la
+/// fenêtre pendant un appel en cours.
+fn avec_etat<R>(f: impl FnOnce(&mut Etat) -> R) -> Option<R> {
+    ETAT.with(|e| e.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+fn fenetre_ouverte() -> Option<HWND> {
+    unsafe { FindWindowW(CLASSE, None).ok() }.filter(|f| !f.is_invalid())
+}
+
+/// Prévient l'icône que les réglages ont changé (depuis la fenêtre de réglages).
+pub fn prevenir_reglages_changes() {
+    if let Some(f) = fenetre_ouverte() {
+        let _ = unsafe { PostMessageW(Some(f), MSG_RELIRE, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+/// Demande à la copie déjà ouverte d'afficher les réglages.
+pub fn demander_les_reglages() {
+    if let Some(f) = fenetre_ouverte() {
+        let _ = unsafe { PostMessageW(Some(f), MSG_OUVRIR, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+fn poster(fenetre: isize, message: u32, valeur: usize) {
+    let _ = unsafe { PostMessageW(Some(HWND(fenetre as *mut _)), message, WPARAM(valeur), LPARAM(0)) };
+}
+
+fn minuterie(e: &Etat, id: usize, delai: Duration) {
+    unsafe { SetTimer(Some(e.fenetre), id, delai.as_millis() as u32, None) };
+}
+
+fn arreter(e: &Etat, id: usize) {
+    let _ = unsafe { KillTimer(Some(e.fenetre), id) };
+}
+
+/// Présent tant que le démarrage n'a pas réussi : s'il est là au lancement
+/// suivant, Nostos s'est arrêté net la dernière fois.
+fn temoin() -> PathBuf {
+    profils::dossier().join("demarrage.en-cours")
+}
+
+pub fn lancer(lancement: Lancement) {
+    menus_sombres();
+    let (reglages, premier_lancement, illisibles) = match Reglages::lire() {
+        Lecture::Lus(r) => (r, false, false),
+        Lecture::Absents => (Reglages::default(), true, false),
+        Lecture::Illisibles => {
+            profils::mettre_de_cote();
+            (Reglages::default(), false, true)
+        }
+    };
+    let prudent = temoin().exists();
+    let _ = std::fs::create_dir_all(profils::dossier());
+    let _ = std::fs::write(temoin(), b"");
+    noter(format!(
+        "lancement de {}{}{}{}{}",
+        textes::version(),
+        if lancement.ouverture_de_session { ", ouverture de session" } else { "" },
+        if lancement.apres_maj { ", après mise à jour" } else { "" },
+        if lancement.a_blanc { ", à blanc" } else { "" },
+        if prudent { ", prudent (arrêt net au lancement précédent)" } else { "" },
+    ));
+
+    unsafe {
+        let instance: HINSTANCE = GetModuleHandleW(None).map(Into::into).unwrap_or_default();
+        let classe =
+            WNDCLASSW { lpfnWndProc: Some(procedure), hInstance: instance, lpszClassName: CLASSE, ..Default::default() };
+        RegisterClassW(&classe);
+        // Fenêtre jamais affichée : elle reçoit les clics de l'icône et les nouvelles.
+        let Ok(fenetre) = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            CLASSE,
+            w!("Nostos"),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance),
+            None,
+        ) else {
+            return;
+        };
+        let message_barre = RegisterWindowMessageW(w!("TaskbarCreated"));
+        ETAT.with(|e| {
+            *e.borrow_mut() = Some(Etat {
+                fenetre,
+                lancement,
+                lance_a: Instant::now(),
+                reglages,
+                audio: None,
+                essais_audio: 0,
+                moteur: Moteur::default(),
+                garde_fou: GardeFou::default(),
+                motif_impose: Some(if lancement.apres_maj { Motif::Reprise } else { Motif::Appliquer }),
+                premiere_nouvelle: None,
+                dernier_branchement: None,
+                branchement_a_voir: false,
+                absents: Vec::new(),
+                absents_signales: Vec::new(),
+                derniere_annulation: None,
+                refus_signale: false,
+                prudent,
+                recherche_en_cours: false,
+                recherche_demandee: false,
+                maj: None,
+                maj_prete: false,
+                icone: HICON::default(),
+                aspect: None,
+                bulle: String::new(),
+                message_barre,
+            })
+        });
+        avec_etat(|e| {
+            ajouter_icone(e);
+            minuterie(e, MIN_TEMOIN, TEMOIN);
+            if prudent {
+                chercher_maj(e);
+            } else {
+                ouvrir_audio(e);
+                minuterie(e, MIN_MAJ, PREMIERE_MAJ);
+            }
+            if lancement.apres_maj {
+                notifier(e, &textes::mis_a_jour());
+            }
+            if illisibles {
+                notifier(e, &textes::reglages_illisibles());
+            }
+        });
+        if premier_lancement {
+            ouvrir_reglages();
+        }
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    // Ferme l'écoute de l'audio avant de partir.
+    ETAT.with(|e| e.borrow_mut().take());
+    let _ = std::fs::remove_file(temoin());
+}
+
+unsafe extern "system" fn procedure(fenetre: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_TIMER => {
+            avec_etat(|e| minuterie_echue(e, wparam.0));
+        }
+        MSG_AUDIO => {
+            avec_etat(|e| nouvelle_audio(e, wparam.0 == 1));
+        }
+        MSG_ICONE => {
+            if matches!((lparam.0 & 0xFFFF) as u32, NIN_SELECT | NIN_KEYSELECT | WM_CONTEXTMENU) {
+                ouvrir_menu(fenetre);
+            }
+        }
+        MSG_MAJ => {
+            // La réponse voyage dans le message, sous forme de pointeur.
+            let resultat = unsafe { Box::from_raw(wparam.0 as *mut Resultat) };
+            avec_etat(|e| reponse_maj(e, *resultat));
+        }
+        MSG_RELIRE => {
+            avec_etat(relire_reglages);
+        }
+        MSG_OUVRIR => ouvrir_reglages(),
+        MSG_REMETTRE_ICONE => {
+            avec_etat(ajouter_icone);
+        }
+        WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMRESUMEAUTOMATIC => {
+            avec_etat(|e| nouvelle_audio(e, true));
+        }
+        WM_ENDSESSION if wparam.0 != 0 => {
+            // Windows s'arrête : ce n'est pas un arrêt net.
+            let _ = std::fs::remove_file(temoin());
+        }
+        WM_DESTROY => unsafe { PostQuitMessage(0) },
+        _ => {
+            // Explorateur relancé : l'icône est à remettre.
+            if avec_etat(|e| msg != 0 && msg == e.message_barre) == Some(true) {
+                poster(fenetre.0 as isize, MSG_REMETTRE_ICONE, 0);
+            }
+            return unsafe { DefWindowProcW(fenetre, msg, wparam, lparam) };
+        }
+    }
+    LRESULT(if msg == WM_POWERBROADCAST { 1 } else { 0 })
+}
+
+fn minuterie_echue(e: &mut Etat, id: usize) {
+    arreter(e, id);
+    match id {
+        MIN_EXAMEN => examiner(e),
+        MIN_ABSENTS => signaler_absents(e),
+        MIN_MAJ => {
+            // Une version déjà rapatriée attend peut-être la fermeture des réglages.
+            if e.maj_prete { installer_si_possible(e) } else { chercher_maj(e) }
+        }
+        MIN_AUDIO => ouvrir_audio(e),
+        MIN_TEMOIN => {
+            let _ = std::fs::remove_file(temoin());
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Audio
+// ---------------------------------------------------------------------------
+
+fn ouvrir_audio(e: &mut Etat) {
+    e.prudent = false;
+    if e.audio.is_some() {
+        return;
+    }
+    let adresse = e.fenetre.0 as isize;
+    let ouvert = Audio::ouvrir().and_then(|mut a| {
+        a.ecouter(move |n| poster(adresse, MSG_AUDIO, (n == Nouvelle::Appareils) as usize))?;
+        Ok(a)
+    });
+    match ouvert {
+        Ok(a) => {
+            e.audio = Some(a);
+            examiner(e);
+        }
+        Err(erreur) => {
+            // Au démarrage de Windows, le service audio n'est pas toujours prêt.
+            e.essais_audio += 1;
+            if e.essais_audio == ESSAIS_AUDIO {
+                noter(format!("audio indisponible : {erreur}"));
+                notifier(e, &textes::audio_indisponible());
+            }
+            let delai = if e.essais_audio < ESSAIS_AUDIO { NOUVEL_ESSAI_AUDIO } else { NOUVEL_ESSAI_AUDIO * 30 };
+            minuterie(e, MIN_AUDIO, delai);
+        }
+    }
+}
+
+fn nouvelle_audio(e: &mut Etat, branchement: bool) {
+    let maintenant = Instant::now();
+    if branchement {
+        e.dernier_branchement = Some(maintenant);
+        e.branchement_a_voir = true;
+    }
+    let premiere = *e.premiere_nouvelle.get_or_insert(maintenant);
+    let reste = (premiere + REPOS_MAX).saturating_duration_since(maintenant);
+    minuterie(e, MIN_EXAMEN, REPOS.min(reste).max(Duration::from_millis(10)));
+}
+
+/// Motif d'un examen qui suit une nouvelle de Windows.
+fn motif(e: &Etat, maintenant: Instant) -> Motif {
+    let ouverture = e.lancement.ouverture_de_session && maintenant.duration_since(e.lance_a) < OUVERTURE;
+    let recent = e.dernier_branchement.is_some_and(|t| {
+        // Le changement date de la première nouvelle, pas de la fin de l'attente.
+        e.premiere_nouvelle.unwrap_or(maintenant).saturating_duration_since(t) < GRACE
+    });
+    if ouverture || e.branchement_a_voir || recent { Motif::Branchement } else { Motif::Changement }
+}
+
+fn examiner(e: &mut Etat) {
+    let maintenant = Instant::now();
+    let motif = e.motif_impose.take().unwrap_or_else(|| motif(e, maintenant));
+    e.premiere_nouvelle = None;
+    e.branchement_a_voir = false;
+    let Some(audio) = &e.audio else {
+        // Rien n'a encore pu être appliqué : le motif reste dû.
+        e.motif_impose = Some(motif);
+        return;
+    };
+    let vue = match audio.vue() {
+        Ok(v) => v,
+        Err(erreur) => {
+            noter(format!("lecture des appareils impossible : {erreur}"));
+            e.motif_impose = Some(motif);
+            minuterie(e, MIN_EXAMEN, NOUVEL_ESSAI_AUDIO);
+            return;
+        }
+    };
+    let Some(profil) = e.reglages.profil().cloned() else {
+        e.absents.clear();
+        rafraichir(e);
+        return;
+    };
+
+    let en_pause = e.garde_fou.en_pause(maintenant) && motif != Motif::Appliquer;
+    if !en_pause {
+        let decision = e.moteur.examiner(&profil, &vue, motif);
+        for action in &decision.actions {
+            let nom = nom_de(&vue, action.place, &action.id);
+            let place = textes::place(action.place);
+            if e.lancement.a_blanc {
+                noter(format!("à blanc, {motif:?} : {place} → {nom}"));
+                continue;
+            }
+            match audio.regler(action.place, &action.id) {
+                Ok(()) => noter(format!("{motif:?} : {place} → {nom}")),
+                Err(refus) => {
+                    noter(format!("{motif:?} : {place} → {nom} : {refus}"));
+                    if !e.refus_signale && !appareil_parti(audio, action.place, &action.id, refus) {
+                        e.refus_signale = true;
+                        notifier(e, &textes::refus_de_windows());
+                        chercher_maj(e);
+                    }
+                    break;
+                }
+            }
+        }
+        let bras_de_fer = !e.lancement.a_blanc
+            && motif == Motif::Changement
+            && !decision.actions.is_empty()
+            && e.garde_fou.noter(maintenant);
+        if bras_de_fer {
+            noter("pause : un autre logiciel change sans cesse les appareils");
+            notifier(e, &textes::bras_de_fer());
+        } else if let Some(place) = decision.annules.first()
+            && e.derniere_annulation.is_none_or(|t| maintenant.duration_since(t) > ENTRE_DEUX_ANNULATIONS)
+        {
+            e.derniere_annulation = Some(maintenant);
+            notifier(e, &textes::changement_annule(*place, &profil.nom));
+        }
+    }
+
+    suivre_absents(e, Moteur::absents(&profil, &vue));
+    rafraichir(e);
+}
+
+/// L'appareil a pu être débranché entre la lecture et le réglage : ce n'est pas
+/// Windows qui refuse.
+fn appareil_parti(audio: &Audio, place: Place, id: &str, refus: Refus) -> bool {
+    !matches!(refus, Refus::Interface(_))
+        && audio.vue().is_ok_and(|v| !v.appareils(place).iter().any(|a| a.id == id))
+}
+
+fn nom_de(vue: &Vue, place: Place, id: &str) -> String {
+    vue.appareils(place).iter().find(|a| a.id == id).map(|a| a.nom.clone()).unwrap_or_else(|| id.to_string())
+}
+
+fn suivre_absents(e: &mut Etat, absents: Vec<Place>) {
+    e.absents_signales.retain(|p| absents.contains(p));
+    let nouveaux = absents.iter().any(|p| !e.absents.contains(p));
+    e.absents = absents;
+    if e.absents.iter().all(|p| e.absents_signales.contains(p)) {
+        arreter(e, MIN_ABSENTS);
+    } else if nouveaux {
+        let depuis = e.lance_a.elapsed();
+        let delai = ABSENTS_AU_LANCEMENT.saturating_sub(depuis).max(ABSENTS_ENSUITE);
+        minuterie(e, MIN_ABSENTS, delai);
+    }
+}
+
+fn noms_absents(e: &Etat) -> Vec<String> {
+    let Some(profil) = e.reglages.profil() else { return Vec::new() };
+    let mut noms: Vec<String> = Vec::new();
+    for nom in e.absents.iter().filter_map(|p| profil.appareil(*p)).map(|a| a.nom.clone()) {
+        if !noms.contains(&nom) {
+            noms.push(nom);
+        }
+    }
+    noms
+}
+
+fn signaler_absents(e: &mut Etat) {
+    let noms = noms_absents(e);
+    e.absents_signales = e.absents.clone();
+    if noms.is_empty() {
+        return;
+    }
+    noter(format!("en attente de : {}", noms.join(", ")));
+    if e.reglages.messages {
+        notifier(e, &textes::appareils_absents(&noms));
+    }
+}
+
+fn relire_reglages(e: &mut Etat) {
+    let Lecture::Lus(neufs) = Reglages::lire() else { return };
+    let avant = e.reglages.profil().cloned();
+    e.reglages = neufs;
+    let apres = e.reglages.profil().cloned();
+    // Un simple changement de nom ne remet pas le son en place.
+    let meme = match (&avant, &apres) {
+        (Some(a), Some(b)) => Place::TOUTES.iter().all(|p| a.appareil(*p) == b.appareil(*p)) && a.force == b.force,
+        (None, None) => true,
+        _ => false,
+    };
+    if meme { rafraichir(e) } else { appliquer(e) }
+}
+
+/// Remet le profil actif en entier.
+fn appliquer(e: &mut Etat) {
+    e.motif_impose = Some(Motif::Appliquer);
+    e.garde_fou.oublier();
+    e.refus_signale = false;
+    examiner(e);
+}
+
+fn enregistrer(e: &Etat) {
+    if let Err(erreur) = e.reglages.enregistrer() {
+        noter(format!("réglages non enregistrés : {erreur}"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mise à jour
+// ---------------------------------------------------------------------------
+
+fn chercher_maj(e: &mut Etat) {
+    if e.recherche_en_cours {
+        return;
+    }
+    e.recherche_en_cours = true;
+    let adresse = e.fenetre.0 as isize;
+    maj::chercher(e.reglages.mises_a_jour || e.recherche_demandee, move |r| {
+        poster(adresse, MSG_MAJ, Box::into_raw(Box::new(r)) as usize);
+    });
+}
+
+fn reponse_maj(e: &mut Etat, resultat: Resultat) {
+    e.recherche_en_cours = false;
+    let demandee = std::mem::take(&mut e.recherche_demandee);
+    minuterie(e, MIN_MAJ, RYTHME_MAJ);
+    match resultat {
+        Resultat::AJour => {
+            if demandee {
+                notifier(e, &textes::a_jour());
+            }
+        }
+        Resultat::Disponible(info) => {
+            let version = maj::version(&info);
+            if e.maj.as_ref().is_none_or(|m| maj::version(m) != version) {
+                notifier(e, &textes::maj_disponible(&version));
+            }
+            e.maj = Some(info);
+        }
+        Resultat::Prete(info) => {
+            e.maj = Some(info);
+            e.maj_prete = true;
+            installer_si_possible(e);
+        }
+        Resultat::Echec(erreur) => {
+            noter(format!("mise à jour : {erreur}"));
+            if demandee {
+                notifier(e, &textes::maj_impossible());
+            }
+        }
+    }
+    if e.prudent {
+        ouvrir_audio(e);
+    }
+}
+
+/// Installe la version rapatriée : Nostos se ferme, Velopack le remplace et le
+/// relance. Le son ne bouge pas, Windows garde les appareils en place.
+fn installer_si_possible(e: &mut Etat) {
+    let Some(info) = &e.maj else { return };
+    if crate::fenetre::ouverte() {
+        minuterie(e, MIN_MAJ, MAJ_REPORTEE);
+        return;
+    }
+    let version = maj::version(info);
+    if !maj::essai_permis(&version) {
+        noter(format!("mise à jour {version} : déjà tentée sans succès, laissée de côté"));
+        e.maj_prete = false;
+        return;
+    }
+    noter(format!("mise à jour vers {version}"));
+    match maj::installer(info, e.lancement.a_blanc) {
+        Ok(()) => quitter(e),
+        Err(erreur) => {
+            noter(format!("mise à jour : {erreur}"));
+            e.maj_prete = false;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Icône et messages
+// ---------------------------------------------------------------------------
+
+fn aspect(e: &Etat) -> Aspect {
+    if !e.absents.is_empty() {
+        Aspect::Attente
+    } else if e.reglages.profil().is_some_and(|p| p.force) {
+        Aspect::Force
+    } else {
+        Aspect::Normal
+    }
+}
+
+fn charger_icone(numero: usize, mesure: SYSTEM_METRICS_INDEX) -> HICON {
+    unsafe {
+        let taille = GetSystemMetricsForDpi(mesure, GetDpiForSystem());
+        let instance: HINSTANCE = GetModuleHandleW(None).map(Into::into).unwrap_or_default();
+        LoadImageW(Some(instance), PCWSTR(numero as *const u16), IMAGE_ICON, taille, taille, LR_DEFAULTCOLOR)
+            .map(|h| HICON(h.0))
+            .unwrap_or_default()
+    }
+}
+
+fn icone_pour(aspect: Aspect) -> HICON {
+    // Numéros des ressources posées par build.rs.
+    let numero = match aspect {
+        Aspect::Normal => 1,
+        Aspect::Attente => 2,
+        Aspect::Force => 3,
+    };
+    charger_icone(numero, SM_CXSMICON)
+}
+
+fn bulle(e: &Etat) -> String {
+    let profil = e.reglages.profil();
+    textes::bulle(profil.map(|p| p.nom.as_str()), profil.is_some_and(|p| p.force), noms_absents(e).len())
+}
+
+fn donnees_icone(e: &Etat) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: e.fenetre, uID: 1, ..Default::default() }
+}
+
+fn copier(destination: &mut [u16], texte: &str) {
+    let mut n = 0;
+    for c in texte.chars() {
+        let mut tampon = [0u16; 2];
+        let unites = c.encode_utf16(&mut tampon);
+        if n + unites.len() >= destination.len() {
+            break;
+        }
+        destination[n..n + unites.len()].copy_from_slice(unites);
+        n += unites.len();
+    }
+    destination[n] = 0;
+}
+
+fn poser_icone(e: &mut Etat, d: &mut NOTIFYICONDATAW) {
+    let aspect = aspect(e);
+    let ancienne = std::mem::replace(&mut e.icone, icone_pour(aspect));
+    e.aspect = Some(aspect);
+    d.uFlags |= NIF_ICON;
+    d.hIcon = e.icone;
+    if !ancienne.is_invalid() {
+        let _ = unsafe { DestroyIcon(ancienne) };
+    }
+}
+
+fn ajouter_icone(e: &mut Etat) {
+    let mut d = donnees_icone(e);
+    d.uFlags = NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP;
+    d.uCallbackMessage = MSG_ICONE;
+    poser_icone(e, &mut d);
+    e.bulle = bulle(e);
+    copier(&mut d.szTip, &e.bulle);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &d);
+        let _ = Shell_NotifyIconW(NIM_ADD, &d);
+        d.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        let _ = Shell_NotifyIconW(NIM_SETVERSION, &d);
+    }
+}
+
+/// Redessine l'icône et l'info-bulle seulement si elles ont changé.
+fn rafraichir(e: &mut Etat) {
+    let b = bulle(e);
+    let change = e.aspect != Some(aspect(e));
+    if !change && e.bulle == b {
+        return;
+    }
+    let mut d = donnees_icone(e);
+    d.uFlags = NIF_TIP | NIF_SHOWTIP;
+    copier(&mut d.szTip, &b);
+    if change {
+        poser_icone(e, &mut d);
+    }
+    e.bulle = b;
+    let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
+}
+
+/// Message discret en bas à droite : sans son, et tu en mode « Ne pas déranger ».
+fn notifier(e: &Etat, m: &Message) {
+    let mut d = donnees_icone(e);
+    d.uFlags = NIF_INFO;
+    d.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
+    d.hBalloonIcon = charger_icone(1, SM_CXICON);
+    copier(&mut d.szInfoTitle, &m.titre);
+    copier(&mut d.szInfo, &m.texte);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
+        let _ = DestroyIcon(d.hBalloonIcon);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Menu
+// ---------------------------------------------------------------------------
+
+fn ouvrir_menu(fenetre: HWND) {
+    let Some(menu) = avec_etat(|e| construire_menu(e)).flatten() else { return };
+    let choix = unsafe {
+        let mut point = POINT::default();
+        let _ = GetCursorPos(&mut point);
+        // Sans cela, le menu ne se ferme pas quand on clique ailleurs.
+        let _ = SetForegroundWindow(fenetre);
+        let drapeaux = TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY;
+        let choix = TrackPopupMenu(menu, drapeaux, point.x, point.y, None, fenetre, None);
+        let _ = PostMessageW(Some(fenetre), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        choix.0 as usize
+    };
+    executer(choix);
+}
+
+fn construire_menu(e: &Etat) -> Option<HMENU> {
+    let menu = unsafe { CreatePopupMenu().ok()? };
+    let ajouter = |drapeaux: MENU_ITEM_FLAGS, id: usize, texte: &str| {
+        // « & » souligne la lettre suivante dans un menu : il faut le doubler.
+        let t = large(&texte.replace('&', "&&"));
+        let _ = unsafe { AppendMenuW(menu, MF_STRING | drapeaux, id, PCWSTR(t.as_ptr())) };
+    };
+    let separer = || {
+        let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, None) };
+    };
+    let coche = |oui: bool| if oui { MF_CHECKED } else { MENU_ITEM_FLAGS(0) };
+
+    if e.reglages.profils.is_empty() {
+        ajouter(MENU_ITEM_FLAGS(0), CMD_REGLAGES, textes::MENU_AUCUN_PROFIL);
+        separer();
+    } else {
+        for (i, p) in e.reglages.profils.iter().enumerate() {
+            let actif = i == e.reglages.actif;
+            ajouter(coche(actif), CMD_PROFIL + i, &textes::raccourcir(&p.nom, 60));
+            if actif {
+                for nom in noms_absents(e) {
+                    ajouter(MF_GRAYED, 0, &textes::menu_absent(&textes::raccourcir(&nom, 60)));
+                }
+            }
+        }
+        separer();
+        ajouter(MENU_ITEM_FLAGS(0), CMD_REMETTRE, textes::MENU_REMETTRE);
+        ajouter(coche(e.reglages.profil().is_some_and(|p| p.force)), CMD_FORCE, textes::MENU_FORCE);
+        separer();
+        ajouter(MENU_ITEM_FLAGS(0), CMD_REGLAGES, textes::MENU_REGLAGES);
+    }
+    ajouter(coche(demarrage::actif()), CMD_DEMARRAGE, textes::MENU_DEMARRAGE);
+    match &e.maj {
+        _ if e.recherche_en_cours => ajouter(MF_GRAYED, 0, textes::MENU_CHERCHE),
+        Some(info) => ajouter(MENU_ITEM_FLAGS(0), CMD_MAJ, &textes::menu_installer(&maj::version(info))),
+        None => ajouter(MENU_ITEM_FLAGS(0), CMD_MAJ, textes::MENU_CHERCHER),
+    }
+    separer();
+    ajouter(MF_GRAYED, 0, &textes::version());
+    ajouter(MENU_ITEM_FLAGS(0), CMD_QUITTER, textes::MENU_QUITTER);
+    Some(menu)
+}
+
+fn executer(choix: usize) {
+    match choix {
+        CMD_REMETTRE => {
+            avec_etat(appliquer);
+        }
+        CMD_FORCE => {
+            avec_etat(|e| {
+                let actif = e.reglages.actif;
+                let Some(p) = e.reglages.profils.get_mut(actif) else { return };
+                p.force = !p.force;
+                let force = p.force;
+                enregistrer(e);
+                // Activer remet tout en place ; couper ne touche à rien.
+                if force { appliquer(e) } else { rafraichir(e) }
+            });
+        }
+        CMD_REGLAGES => ouvrir_reglages(),
+        CMD_DEMARRAGE => demarrage::regler(!demarrage::actif()),
+        CMD_MAJ => {
+            avec_etat(|e| {
+                e.recherche_demandee = true;
+                chercher_maj(e);
+            });
+        }
+        CMD_QUITTER => {
+            avec_etat(quitter);
+        }
+        n if n >= CMD_PROFIL => {
+            avec_etat(|e| {
+                let rang = n - CMD_PROFIL;
+                if rang < e.reglages.profils.len() {
+                    e.reglages.actif = rang;
+                    enregistrer(e);
+                    noter(format!("profil choisi : {}", e.reglages.profils[rang].nom));
+                    appliquer(e);
+                }
+            });
+        }
+        _ => {}
+    }
+}
+
+/// La fenêtre de réglages est un programme à part, lancé à la demande : une
+/// fois fermée, elle ne pèse plus rien.
+fn ouvrir_reglages() {
+    if crate::fenetre::mettre_devant() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    if let Err(erreur) = std::process::Command::new(exe).arg(crate::fenetre::ARGUMENT).spawn() {
+        noter(format!("fenêtre de réglages : {erreur}"));
+    }
+}
+
+fn quitter(e: &mut Etat) {
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &donnees_icone(e));
+        PostQuitMessage(0);
+    }
+}
+
+/// Le profil actif, comparé à ce que Windows annonce (`--etat`).
+pub fn decrire(vue: &Vue, reglages: &Reglages) -> String {
+    let mut s = String::new();
+    for place in Place::TOUTES {
+        s += &format!("{}\n", textes::place(place));
+        let voulu = reglages.profil().and_then(|p| p.appareil(place));
+        let cible = voulu.and_then(|v| trouver(v, vue.appareils(place)));
+        for a in vue.appareils(place) {
+            let defaut = vue.defauts[place.rang()].as_ref() == Some(&a.id);
+            let profil = cible.as_ref() == Some(&a.id);
+            s += &format!(
+                "  {} {}{}\n",
+                if defaut { "→" } else { " " },
+                a.nom,
+                if profil { "   [profil]" } else { "" }
+            );
+        }
+        if let (Some(v), None) = (voulu, &cible) {
+            s += &format!("    {}   [profil]\n", textes::absent(&v.nom));
+        }
+    }
+    s
+}
+
+/// Menus sombres quand Windows est en mode sombre. Fonctions non documentées
+/// d'uxtheme (numéros 135 et 136) ; si elles manquent, le menu reste clair.
+fn menus_sombres() {
+    unsafe {
+        let Ok(module) = LoadLibraryW(w!("uxtheme.dll")) else { return };
+        if let Some(f) = GetProcAddress(module, PCSTR(135 as *const u8)) {
+            let regler: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(f);
+            regler(1); // Suit le thème de Windows.
+        }
+        if let Some(f) = GetProcAddress(module, PCSTR(136 as *const u8)) {
+            let vider: unsafe extern "system" fn() = std::mem::transmute(f);
+            vider();
+        }
+    }
+}

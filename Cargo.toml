@@ -1,0 +1,48 @@
+[package]
+name = "nostos"
+version = "0.1.0"
+edition = "2024"
+description = "Remet les entrées et sorties audio par défaut de Windows."
+publish = false
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+# Fenêtre de réglages, dessinée par le processeur (pas de carte graphique à réveiller). Licence au choix :
+# GPL-3.0 ou « Royalty-free 2.0 » (mention de Slint) ; à trancher avec la licence de Nostos.
+slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility"] }
+velopack = "1.2"
+windows-core = "0.62"
+windows = { version = "0.62", features = [
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+embed-resource = "3.0.12"
+slint-build = { version = "1.19.1", default-features = false, features = ["compat-1-18"] }
+
+[features]
+# Essais de mise à jour depuis un dossier (NOSTOS_MAJ_SOURCE). Jamais dans une version publiée.
+essai-maj = []
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
