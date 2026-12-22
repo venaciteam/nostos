@@ -58,11 +58,22 @@ def symbole(d, u, nom, petit):
             w = 44 if not petit else 56
             d.rounded_rectangle([(x - w / 2) * u, (600 - demi) * u, (x + w / 2) * u, (600 + demi) * u], radius=w / 2 * u, fill=(0, 0, 0, 0))
     else:
-        # Haut-parleur, avec la flèche du retour à la place des ondes.
-        d.polygon([(x * u, y * u) for x, y in [(190, 410), (320, 410), (500, 250), (500, 774), (320, 614), (190, 614)]], fill=blanc(255))
-        r, cx, cy = 150, 600, 512
-        d.arc([(cx - r - e / 2) * u, (cy - r - e / 2) * u, (cx + r + e / 2) * u, (cy + r + e / 2) * u], start=-90, end=90, fill=blanc(170), width=round(e * u))
-        fleche(d, u, (604, cy + r), 180, 112 if not petit else 140, 170)
+        # Haut-parleur, et la flèche qui y ramène le son. Un vide les sépare :
+        # collés, ils ne se distinguent plus en petit.
+        if petit:
+            corps = [(64, 404), (166, 404), (340, 232), (340, 792), (166, 620), (64, 620)]
+            x0, x1, haut, bas, trait, pointe, alpha = 652, 722, 336, 688, 112, 158, 255
+        else:
+            corps = [(158, 412), (276, 412), (446, 258), (446, 766), (276, 612), (158, 612)]
+            x0, x1, haut, bas, trait, pointe, alpha = 640, 716, 366, 658, 78, 122, 235
+        d.polygon([(x * u, y * u) for x, y in corps], fill=blanc(255))
+        r, cy = (bas - haut) / 2, (haut + bas) / 2
+        t = trait / 2
+        depart = 500 if petit else 566
+        d.rectangle([depart * u, (haut - t) * u, x1 * u, (haut + t) * u], fill=blanc(alpha))
+        d.arc([(x1 - r - t) * u, (haut - t) * u, (x1 + r + t) * u, (bas + t) * u], start=-90, end=90, fill=blanc(alpha), width=round(trait * u))
+        d.rectangle([x0 * u, (bas - t) * u, x1 * u, (bas + t) * u], fill=blanc(alpha))
+        fleche(d, u, (x0 + 6, bas), 180, pointe, alpha)
 
 
 def icone(taille, teinte=CHOIX[0], nom=CHOIX[1], etat="normal"):
@@ -83,13 +94,15 @@ def icone(taille, teinte=CHOIX[0], nom=CHOIX[1], etat="normal"):
     symbole(ImageDraw.Draw(calque), u, nom, petit)
     image = Image.alpha_composite(image, calque)
     if etat == "force":
-        # Pastille du mode forcé, détachée du fond par un creux.
-        r, c = (232, 780) if petit else (190, 810)
+        # Pastille du mode forcé, détachée du fond par un creux. En haut : la
+        # pointe de la flèche, en bas, reste visible.
+        r, c = (200, 824) if petit else (168, 844)
+        h = 1024 - c
         creux = Image.new("L", (g, g), 255)
-        ImageDraw.Draw(creux).ellipse([(c - r - 60) * u, (c - r - 60) * u, (c + r + 60) * u, (c + r + 60) * u], fill=0)
+        ImageDraw.Draw(creux).ellipse([(c - r - 56) * u, (h - r - 56) * u, (c + r + 56) * u, (h + r + 56) * u], fill=0)
         vide = Image.new("RGBA", (g, g), (0, 0, 0, 0))
         image = Image.composite(image, vide, creux)
-        ImageDraw.Draw(image).ellipse([(c - r) * u, (c - r) * u, (c + r) * u, (c + r) * u], fill=(255, 176, 60, 255))
+        ImageDraw.Draw(image).ellipse([(c - r) * u, (h - r) * u, (c + r) * u, (h + r) * u], fill=(255, 176, 60, 255))
     return image.resize((taille, taille), Image.LANCZOS)
 
 
