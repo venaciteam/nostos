@@ -363,66 +363,99 @@ mod tests {
         assert_eq!(noms[3], "Appareil z (non détecté)");
     }
 
-    /// Dessine la fenêtre hors écran (`NOSTOS_APERCU=<dossier>`), en pixels RVB
-    /// bruts, pour la regarder sans rien ouvrir.
+    /// Dessine la fenêtre hors écran, en pixels RVB bruts : pour la regarder sans
+    /// rien ouvrir, et pour les captures de la vitrine. Appareils inventés.
+    /// `NOSTOS_APERCU=<dossier>`, dans les deux thèmes.
     #[test]
-    #[ignore = "écrit une image"]
+    #[ignore = "écrit des images"]
     fn apercu() {
-        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
         use slint::language::ColorScheme;
-        use slint::platform::{Platform, WindowAdapter};
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+        use slint::platform::{Platform, WindowAdapter, WindowEvent};
         struct HorsEcran(Rc<MinimalSoftwareWindow>);
         impl Platform for HorsEcran {
             fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
                 Ok(self.0.clone())
             }
         }
+        const ECHELLE: f32 = 2.0;
         let dossier = std::path::PathBuf::from(std::env::var("NOSTOS_APERCU").unwrap());
-        let (l, h) = (820u32, 1000u32);
         let fenetre = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         slint::platform::set_platform(Box::new(HorsEcran(fenetre.clone()))).unwrap();
         let ui = FenetreReglages::new().unwrap();
-        fenetre.set_size(slint::PhysicalSize::new(l, h));
-        let presents = [app("Console Main"), app("Console Chat"), app("Écran")];
-        let voulus = [Some(app("Console Main")), Some(app("Console Chat")), Some(app("Casque")), None];
-        let choix: Vec<Choix> = Place::TOUTES
-            .into_iter()
-            .zip(&voulus)
-            .map(|(place, v)| {
-                let (noms, rang, absent) = options(v.as_ref(), &presents);
-                let noms: Vec<SharedString> = noms.into_iter().map(Into::into).collect();
-                Choix {
-                    titre: textes::place(place).into(),
-                    aide: aide(place).into(),
-                    options: ModelRc::new(VecModel::from(noms)),
-                    rang: rang as i32,
-                    absent,
-                }
-            })
-            .collect();
-        ui.set_choix(ModelRc::new(VecModel::from(choix)));
-        ui.set_profils(ModelRc::new(VecModel::from(vec![
-            LigneProfil { nom: "Bureau".into(), actif: true, force: true },
-            LigneProfil { nom: "VR".into(), actif: false, force: false },
-        ])));
-        ui.set_nom("Bureau".into());
-        ui.set_force(true);
+        ui.window().dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: ECHELLE });
+
+        let nomme = |nom: &str| Appareil { id: nom.into(), nom: nom.into() };
+        let sorties = [nomme("Enceintes (Carte son USB)"), nomme("Casque (Casque sans fil)"), nomme("Écran (HDMI)")];
+        let entrees = [nomme("Micro (Micro USB)"), nomme("Micro (Casque sans fil)"), nomme("Micro (Webcam)")];
+        let remplir = |voulus: [&Appareil; 4]| {
+            let choix: Vec<Choix> = Place::TOUTES
+                .into_iter()
+                .zip(voulus)
+                .map(|(place, v)| {
+                    let presents = if place.est_sortie() { &sorties } else { &entrees };
+                    let (noms, rang, absent) = options(Some(v), presents);
+                    let noms: Vec<SharedString> = noms.into_iter().map(Into::into).collect();
+                    Choix {
+                        titre: textes::place(place).into(),
+                        aide: aide(place).into(),
+                        options: ModelRc::new(VecModel::from(noms)),
+                        rang: rang as i32,
+                        absent,
+                    }
+                })
+                .collect();
+            ui.set_choix(ModelRc::new(VecModel::from(choix)));
+        };
+        let profils = |actif: usize, force: bool| {
+            let noms = ["Bureau", "Réunion", "Jeu", "Salon"];
+            let lignes = noms.iter().enumerate().map(|(i, n)| LigneProfil {
+                nom: (*n).into(),
+                actif: i == actif,
+                force: i == actif && force,
+            });
+            ui.set_profils(ModelRc::new(VecModel::from(lignes.collect::<Vec<_>>())));
+            ui.set_force(force);
+        };
         ui.set_demarrage(true);
         ui.set_messages(true);
         ui.set_mises_a_jour(true);
         ui.set_version(textes::version().into());
+        ui.set_nom("Bureau".into());
         ui.show().unwrap();
-        for (nom, rang, theme) in [("clair", 0, ColorScheme::Light), ("sombre", 1, ColorScheme::Dark)] {
-            ui.set_choisi(rang);
-            ui.global::<Palette>().set_color_scheme(theme);
-            slint::platform::update_timers_and_animations();
-            let mut pixels = vec![slint::Rgb8Pixel::default(); (l * h) as usize];
-            fenetre.request_redraw();
-            fenetre.draw_if_needed(|r| {
-                r.render(&mut pixels, l as usize);
-            });
-            let octets: Vec<u8> = pixels.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
-            std::fs::write(dossier.join(format!("fenetre-{nom}-{l}x{h}.rgb")), octets).unwrap();
+
+        let parti = nomme("Casque (Casque Bluetooth)");
+        // Nom, taille de la fenêtre, mode forcé, appareil absent.
+        for (vue, l, h, force, absent) in [
+            ("profil", 880u32, 550u32, false, false),
+            ("absent", 880, 550, false, true),
+            ("entiere", 880, 770, true, false),
+        ] {
+            profils(0, force);
+            remplir([&sorties[0], if absent { &parti } else { &sorties[1] }, &entrees[0], &entrees[0]]);
+            let (lp, hp) = ((l as f32 * ECHELLE) as u32, (h as f32 * ECHELLE) as u32);
+            fenetre.set_size(slint::PhysicalSize::new(lp, hp));
+            for (theme, couleurs) in [("clair", ColorScheme::Light), ("sombre", ColorScheme::Dark)] {
+                ui.global::<Palette>().set_color_scheme(couleurs);
+                // Les interrupteurs glissent : l'image se prend une fois arrivés.
+                std::thread::sleep(Duration::from_millis(400));
+                slint::platform::update_timers_and_animations();
+                let mut pixels = vec![slint::Rgb8Pixel::default(); (lp * hp) as usize];
+                for _ in 0..2 {
+                    fenetre.request_redraw();
+                    fenetre.draw_if_needed(|r| {
+                        r.render(&mut pixels, lp as usize);
+                    });
+                    std::thread::sleep(Duration::from_millis(400));
+                    slint::platform::update_timers_and_animations();
+                }
+                fenetre.request_redraw();
+                fenetre.draw_if_needed(|r| {
+                    r.render(&mut pixels, lp as usize);
+                });
+                let octets: Vec<u8> = pixels.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
+                std::fs::write(dossier.join(format!("{vue}-{theme}-{lp}x{hp}.rgb")), octets).unwrap();
+            }
         }
     }
 }
