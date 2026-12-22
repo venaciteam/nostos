@@ -444,9 +444,16 @@ fn examiner(e: &mut Etat) {
         return;
     };
 
+    let absents = Moteur::absents(&profil, &vue);
     let en_pause = e.garde_fou.en_pause(maintenant) && motif != Motif::Appliquer;
     if !en_pause {
         let decision = e.moteur.examiner(&profil, &vue, motif);
+        // Dit au journal si Windows avait déjà tout remis avant Nostos.
+        for place in e.absents.iter().filter(|p| !absents.contains(p)) {
+            let a_remettre = decision.actions.iter().any(|a| a.place == *place);
+            let suite = if a_remettre { "à remettre" } else { "déjà en place" };
+            noter(format!("de retour, {suite} : {}", textes::place(*place)));
+        }
         for action in &decision.actions {
             let nom = nom_de(&vue, action.place, &action.id);
             let place = textes::place(action.place);
@@ -482,7 +489,7 @@ fn examiner(e: &mut Etat) {
         }
     }
 
-    suivre_absents(e, Moteur::absents(&profil, &vue));
+    suivre_absents(e, absents);
     rafraichir(e);
 }
 
