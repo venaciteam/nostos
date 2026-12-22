@@ -277,9 +277,13 @@ pub fn lancer(lancement: Lancement) {
             DispatchMessageW(&msg);
         }
     }
-    // Ferme l'écoute de l'audio avant de partir.
-    ETAT.with(|e| e.borrow_mut().take());
+    // Quelle que soit la façon de fermer : l'icône part, et l'écoute de l'audio
+    // s'arrête.
+    if let Some(e) = ETAT.with(|e| e.borrow_mut().take()) {
+        let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &donnees_icone(&e)) };
+    }
     let _ = std::fs::remove_file(temoin());
+    noter("fermeture");
 }
 
 unsafe extern "system" fn procedure(fenetre: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -603,7 +607,7 @@ fn installer_si_possible(e: &mut Etat) {
     }
     noter(format!("mise à jour vers {version}"));
     match maj::installer(info, e.lancement.a_blanc) {
-        Ok(()) => quitter(e),
+        Ok(()) => unsafe { PostQuitMessage(0) },
         Err(erreur) => {
             noter(format!("mise à jour : {erreur}"));
             e.maj_prete = false;
@@ -812,9 +816,7 @@ fn executer(choix: usize) {
                 chercher_maj(e);
             });
         }
-        CMD_QUITTER => {
-            avec_etat(quitter);
-        }
+        CMD_QUITTER => unsafe { PostQuitMessage(0) },
         n if n >= CMD_PROFIL => {
             avec_etat(|e| {
                 let rang = n - CMD_PROFIL;
@@ -839,13 +841,6 @@ fn ouvrir_reglages() {
     let Ok(exe) = std::env::current_exe() else { return };
     if let Err(erreur) = std::process::Command::new(exe).arg(crate::fenetre::ARGUMENT).spawn() {
         noter(format!("fenêtre de réglages : {erreur}"));
-    }
-}
-
-fn quitter(e: &mut Etat) {
-    unsafe {
-        let _ = Shell_NotifyIconW(NIM_DELETE, &donnees_icone(e));
-        PostQuitMessage(0);
     }
 }
 
