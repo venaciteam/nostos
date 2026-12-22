@@ -65,9 +65,11 @@ const GRACE: Duration = Duration::from_secs(3);
 /// À l'ouverture de session, les appareils arrivent en désordre : tout
 /// changement est attribué à Windows pendant ce temps.
 const OUVERTURE: Duration = Duration::from_secs(60);
-/// Délai avant de signaler un appareil absent, au lancement puis en cours de route.
-const ABSENTS_AU_LANCEMENT: Duration = Duration::from_secs(20);
-const ABSENTS_ENSUITE: Duration = Duration::from_secs(6);
+/// Délai avant de signaler un appareil absent. À l'ouverture de session, les
+/// appareils USB mettent du temps à arriver ; ensuite, il suffit de laisser
+/// passer une coupure d'un instant.
+const ABSENTS_OUVERTURE: Duration = Duration::from_secs(20);
+const ABSENTS: Duration = Duration::from_millis(1500);
 const PREMIERE_MAJ: Duration = Duration::from_secs(90);
 const RYTHME_MAJ: Duration = Duration::from_secs(12 * 3600);
 /// Fenêtre de réglages ouverte au moment d'installer : nouvel essai plus tard.
@@ -502,10 +504,14 @@ fn suivre_absents(e: &mut Etat, absents: Vec<Place>) {
     if e.absents.iter().all(|p| e.absents_signales.contains(p)) {
         arreter(e, MIN_ABSENTS);
     } else if nouveaux {
-        let depuis = e.lance_a.elapsed();
-        let delai = ABSENTS_AU_LANCEMENT.saturating_sub(depuis).max(ABSENTS_ENSUITE);
+        let delai = delai_absents(e.lancement.ouverture_de_session, e.lance_a.elapsed());
         minuterie(e, MIN_ABSENTS, delai);
     }
+}
+
+fn delai_absents(ouverture_de_session: bool, depuis_le_lancement: Duration) -> Duration {
+    let ouverture = if ouverture_de_session { ABSENTS_OUVERTURE } else { Duration::ZERO };
+    ouverture.saturating_sub(depuis_le_lancement).max(ABSENTS)
 }
 
 fn noms_absents(e: &Etat) -> Vec<String> {
@@ -913,5 +919,19 @@ fn menus_sombres() {
             let vider: unsafe extern "system" fn() = std::mem::transmute(f);
             vider();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn un_appareil_absent_est_signale_vite_sauf_a_l_ouverture_de_session() {
+        let s = Duration::from_secs;
+        assert_eq!(delai_absents(false, s(0)), ABSENTS);
+        assert_eq!(delai_absents(true, s(0)), s(20));
+        assert_eq!(delai_absents(true, s(15)), s(5));
+        assert_eq!(delai_absents(true, s(3600)), ABSENTS);
     }
 }
