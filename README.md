@@ -6,6 +6,9 @@ Windows change parfois tout seul la sortie audio ou le micro par défaut : au d�
 
 **[Télécharger pour Windows](https://github.com/venaciteam/nostos/releases/latest/download/Nostos-Setup.exe)** (Windows 10 ou 11, 64 bits)
 
+> [!NOTE]
+> La première version est encore en essai. Le lien de téléchargement fonctionnera dès sa publication.
+
 ## Ce que fait Nostos
 
 - **Profils** : chacun retient une sortie audio, une sortie de communication, un micro et un micro de communication. Un clic sur l'icône près de l'horloge suffit pour en changer.
@@ -24,3 +27,7 @@ Windows change parfois tout seul la sortie audio ou le micro par défaut : au d�
 ## Fabriquer Nostos
 
 Rust et les outils C++ de Visual Studio suffisent : `cargo build --release`. L'interface des réglages est faite avec [Slint](https://slint.dev), l'installateur et les mises à jour avec [Velopack](https://velopack.io).
+
+## Licence
+
+Nostos est un logiciel libre, sous licence [GPL-3.0](LICENSE) ou toute version ultérieure.
