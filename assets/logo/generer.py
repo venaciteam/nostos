@@ -2,7 +2,7 @@
 l'horloge (normal, en attente d'un appareil, mode forcé).
 
     python assets/logo/generer.py                  fichiers du logo choisi
-    python assets/logo/generer.py --apercu DOSSIER planche des variantes
+    python assets/logo/generer.py --apercu DOSSIER [IMAGES VOISINES…]
 
 Recette commune des applis Venacity : carré arrondi plein cadre (rayon 22 %),
 dégradé vertical d'une seule teinte, symbole blanc avec un seul élément plein.
@@ -13,7 +13,7 @@ import math
 import sys
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 ICI = Path(__file__).resolve().parent
 SURECHANTILLONNAGE = 8
@@ -33,7 +33,7 @@ def fleche(d, u, bout, direction, taille, alpha):
     a = math.radians(direction)
     x, y = bout
     dx, dy = math.cos(a), math.sin(a)
-    points = [(x + dx * taille, y + dy * taille), (x - dy * taille, y + dx * taille), (x + dy * taille, y - dx * taille)]
+    points = [(x + dx * taille * 1.35, y + dy * taille * 1.35), (x - dy * taille, y + dx * taille), (x + dy * taille, y - dx * taille)]
     d.polygon([(px * u, py * u) for px, py in points], fill=(255, 255, 255, alpha))
 
 
@@ -42,12 +42,12 @@ def symbole(d, u, nom, petit):
     e = 104 if petit else 76
     if nom == "retour":
         # Boucle ouverte qui ramène au point : le son revient chez lui.
-        r = 268
-        cx, cy = 512, 520
+        r, alpha = 262, (185 if petit else 160)
+        cx, cy = 512, 528
         d.arc([(cx - r - e / 2) * u, (cy - r - e / 2) * u, (cx + r + e / 2) * u, (cy + r + e / 2) * u],
-              start=-50, end=200, fill=blanc(150 if not petit else 185), width=round(e * u))
-        a = math.radians(-50)
-        fleche(d, u, (cx + r * math.cos(a) , cy + r * math.sin(a)), -50 - 90, 150 if not petit else 190, 150 if not petit else 185)
+              start=-24, end=232, fill=blanc(alpha), width=round(e * u))
+        a = math.radians(-22)
+        fleche(d, u, (cx + r * math.cos(a), cy + r * math.sin(a) + 4), -116, 185 if petit else 150, alpha)
         p = 118 if not petit else 140
         d.ellipse([(cx - p) * u, (cy - p) * u, (cx + p) * u, (cy + p) * u], fill=blanc(255))
     elif nom == "maison":
@@ -62,7 +62,7 @@ def symbole(d, u, nom, petit):
         d.polygon([(x * u, y * u) for x, y in [(190, 410), (320, 410), (500, 250), (500, 774), (320, 614), (190, 614)]], fill=blanc(255))
         r, cx, cy = 150, 600, 512
         d.arc([(cx - r - e / 2) * u, (cy - r - e / 2) * u, (cx + r + e / 2) * u, (cy + r + e / 2) * u], start=-90, end=90, fill=blanc(170), width=round(e * u))
-        fleche(d, u, (600, cy + r), 180, 120 if not petit else 150, 170)
+        fleche(d, u, (604, cy + r), 180, 112 if not petit else 140, 170)
 
 
 def icone(taille, teinte=CHOIX[0], nom=CHOIX[1], etat="normal"):
@@ -107,19 +107,46 @@ def fichiers():
     ico(ICI / "nostos-force.ico", "force")
 
 
-def apercu(dossier):
-    tailles = [128, 32, 20, 16]
-    colonne = sum(tailles) + 16 * len(tailles) + 24
-    cas = [(t, "normal") for t in TEINTES] + [(CHOIX[0], "attente"), (CHOIX[0], "force")]
-    planche = Image.new("RGBA", (len(SYMBOLES) * colonne + 24, len(cas) * 152 + 24), (32, 32, 36, 255))
+def apercu(dossier, voisines=()):
+    """Planche : chaque symbole dans chaque teinte, en grand et aux tailles de
+    la barre des tâches, puis les trois états, puis les applis voisines."""
+    police = lambda t: ImageFont.truetype("segoeui.ttf", t)
+    noms = {"retour": "A  La boucle du retour", "maison": "B  La maison du son", "haut-parleur": "C  Le haut-parleur et le retour"}
+    marge, cellule, gauche = 36, 400, 150
+    large = gauche + cellule * len(SYMBOLES) + marge
+    haut = 90 + 170 * len(TEINTES) + 70 + 110 + 70 + 150
+    planche = Image.new("RGBA", (large, haut), (28, 28, 32, 255))
+    d = ImageDraw.Draw(planche)
     for j, s in enumerate(SYMBOLES):
-        for i, (teinte, etat) in enumerate(cas):
-            x = 24 + j * colonne
-            for t in tailles:
-                planche.alpha_composite(icone(t, teinte, s, etat), (x, 24 + i * 152 + (128 - t) // 2))
-                x += t + 16
-    planche.save(Path(dossier) / "nostos-apercu.png")
+        x0 = gauche + j * cellule
+        d.text((x0, 32), noms[s], font=police(22), fill=(240, 240, 240, 255))
+        for i, teinte in enumerate(TEINTES):
+            y0 = 90 + i * 170
+            if j == 0:
+                d.text((marge, y0 + 48), f"{i + 1}  {teinte}", font=police(20), fill=(200, 200, 205, 255))
+            planche.alpha_composite(icone(128, teinte, s), (x0, y0))
+            x = x0 + 156
+            for t in (48, 32, 24, 16):
+                planche.alpha_composite(icone(t, teinte, s), (x, y0 + 64 - t // 2))
+                x += t + 18
+        y0 = 90 + 170 * len(TEINTES) + 50
+        if j == 0:
+            d.text((marge, y0 - 36), "Près de l'horloge : normal, en attente d'un appareil, mode forcé", font=police(18), fill=(200, 200, 205, 255))
+        for k, etat in enumerate(("normal", "attente", "force")):
+            planche.alpha_composite(icone(64, CHOIX[0], s, etat), (x0 + k * 112, y0 + 8))
+            planche.alpha_composite(icone(20, CHOIX[0], s, etat), (x0 + k * 112 + 72, y0 + 30))
+    y0 = 90 + 170 * len(TEINTES) + 70 + 110 + 50
+    d.text((marge, y0 - 20), "À côté des applis existantes", font=police(18), fill=(200, 200, 205, 255))
+    images = [Image.open(v).convert("RGBA").resize((96, 96), Image.LANCZOS) for v in voisines]
+    images += [icone(96, CHOIX[0], s) for s in SYMBOLES]
+    for k, image in enumerate(images):
+        planche.alpha_composite(image, (gauche + k * 124 + (40 if k >= len(voisines) else 0), y0 + 20))
+    planche.save(Path(dossier) / "nostos-icones.png")
 
 
 if __name__ == "__main__":
-    apercu(sys.argv[sys.argv.index("--apercu") + 1]) if "--apercu" in sys.argv else fichiers()
+    if "--apercu" in sys.argv:
+        i = sys.argv.index("--apercu")
+        apercu(sys.argv[i + 1], sys.argv[i + 2 :])
+    else:
+        fichiers()
