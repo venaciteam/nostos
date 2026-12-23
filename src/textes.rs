@@ -51,10 +51,10 @@ pub fn version() -> String {
 }
 
 // Info-bulle (127 caractères au plus).
-pub fn bulle(profil: Option<&str>, force: bool, absents: usize) -> String {
+pub fn bulle(profil: Option<&str>, force: bool, absents: usize, tenue: bool) -> String {
     let mut lignes = vec![match profil {
         None => format!("{NOM} : aucun profil"),
-        Some(p) => format!("{NOM} : {}", raccourcir(p, 60)),
+        Some(p) => format!("{NOM} : {}", raccourcir(p, 40)),
     }];
     if force {
         lignes.push(MENU_FORCE.into());
@@ -63,6 +63,9 @@ pub fn bulle(profil: Option<&str>, force: bool, absents: usize) -> String {
         0 => {}
         1 => lignes.push("En attente d'un appareil".into()),
         n => lignes.push(format!("En attente de {n} appareils")),
+    }
+    if tenue {
+        lignes.push("Son laissé à un autre logiciel".into());
     }
     lignes.join("\n")
 }
@@ -161,7 +164,7 @@ mod tests {
     fn les_textes_tiennent_dans_les_limites_de_windows() {
         let long = "Très long nom d'appareil audio ".repeat(8);
         let taille = |t: &str| t.encode_utf16().count();
-        assert!(taille(&bulle(Some(&long), true, 4)) <= 127);
+        assert!(taille(&bulle(Some(&long), true, 4, true)) <= 127);
         for m in [
             appareils_absents(&[long.clone(), long.clone(), long.clone()]),
             changement_annule(Place::MicroCom, &long),

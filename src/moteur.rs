@@ -7,10 +7,14 @@
 //!   jusque-là ; un changement fait par Windows juste après un branchement est
 //!   annulé.
 //! - Mode forcé : tout écart est annulé, même fait à la main.
+//!
+//! Dans les deux modes, une place tenue par un logiciel de diffusion à distance
+//! est laissée en l'état (voir `diffusion`).
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use crate::diffusion::Avis;
 use crate::profils::{Appareil, Place, Profil};
 
 /// Ce que Windows annonce à un instant donné.
@@ -25,6 +29,13 @@ pub struct Vue {
 impl Vue {
     pub fn appareils(&self, place: Place) -> &[Appareil] {
         if place.est_sortie() { &self.sorties } else { &self.entrees }
+    }
+
+    /// Appareil par défaut : identifiant et nom.
+    pub fn defaut(&self, place: Place) -> Option<(&str, &str)> {
+        let id = self.defauts[place.rang()].as_deref()?;
+        let nom = self.appareils(place).iter().find(|a| a.id == id).map_or("", |a| a.nom.as_str());
+        Some((id, nom))
     }
 
     fn present(&self, place: Place, id: &str) -> bool {
@@ -70,10 +81,16 @@ pub struct Moteur {
 }
 
 impl Moteur {
-    pub fn examiner(&mut self, profil: &Profil, vue: &Vue, motif: Motif) -> Decision {
+    /// `avis` : ce que `diffusion` a constaté pour chaque place.
+    pub fn examiner(&mut self, profil: &Profil, vue: &Vue, motif: Motif, avis: &[Avis; 4]) -> Decision {
         let mut decision = Decision::default();
         for place in Place::TOUTES {
             let i = place.rang();
+            // Un changement fait par un logiciel n'est pas un choix de la personne.
+            let motif = match avis[i] {
+                Avis::Logiciel if motif == Motif::Changement => Motif::Branchement,
+                _ => motif,
+            };
             let Some(voulu) = profil.appareil(place) else {
                 self.ecarts[i] = None;
                 self.presents[i] = false;
@@ -83,6 +100,15 @@ impl Moteur {
             let defaut = vue.defauts[i].clone();
             let revenu = cible.is_some() && !self.presents[i];
             self.presents[i] = cible.is_some();
+
+            if avis[i] == Avis::Tenue {
+                // Rien n'est changé ni retenu ; au retour de l'appareil du profil, c'est lui qui
+                // reprendra la place une fois la diffusion finie.
+                if motif == Motif::Appliquer || revenu || profil.force {
+                    self.ecarts[i] = None;
+                }
+                continue;
+            }
 
             if motif == Motif::Reprise {
                 self.ecarts[i] = if profil.force || defaut == cible { None } else { defaut.clone() };
@@ -187,6 +213,8 @@ impl GardeFou {
 mod tests {
     use super::*;
 
+    const RIEN: [Avis; 4] = [Avis::Rien; 4];
+
     fn app(id: &str, nom: &str) -> Appareil {
         Appareil { id: id.into(), nom: nom.into() }
     }
@@ -226,7 +254,7 @@ mod tests {
     #[test]
     fn au_demarrage_tout_est_remis() {
         let mut m = Moteur::default();
-        let d = m.examiner(&profil(false), &vue(true, false, ["ecran", "ecran", "webcam", "webcam"]), Motif::Appliquer);
+        let d = m.examiner(&profil(false), &vue(true, false, ["ecran", "ecran", "webcam", "webcam"]), Motif::Appliquer, &RIEN);
         assert_eq!(ids(&d), [(Place::Sortie, "main"), (Place::SortieCom, "chat"), (Place::Micro, "mic")]);
         assert!(d.annules.is_empty());
     }
@@ -235,7 +263,7 @@ mod tests {
     fn une_place_vide_n_est_jamais_touchee() {
         let mut m = Moteur::default();
         for motif in [Motif::Appliquer, Motif::Branchement, Motif::Changement, Motif::Reprise] {
-            let d = m.examiner(&profil(true), &vue(true, false, EN_PLACE), motif);
+            let d = m.examiner(&profil(true), &vue(true, false, EN_PLACE), motif, &RIEN);
             assert_eq!(d, Decision::default(), "{motif:?}");
         }
     }
@@ -245,10 +273,10 @@ mod tests {
         let mut m = Moteur::default();
         let p = profil(false);
         let sans = vue(false, false, ["ecran", "ecran", "webcam", "webcam"]);
-        assert!(m.examiner(&p, &sans, Motif::Appliquer).actions.is_empty());
+        assert!(m.examiner(&p, &sans, Motif::Appliquer, &RIEN).actions.is_empty());
         assert_eq!(Moteur::absents(&p, &sans), [Place::Sortie, Place::SortieCom, Place::Micro]);
         // La console revient sans que Windows change lui-même quoi que ce soit.
-        let d = m.examiner(&p, &vue(true, false, ["ecran", "ecran", "webcam", "webcam"]), Motif::Branchement);
+        let d = m.examiner(&p, &vue(true, false, ["ecran", "ecran", "webcam", "webcam"]), Motif::Branchement, &RIEN);
         assert_eq!(d.actions.len(), 3);
     }
 
@@ -256,8 +284,8 @@ mod tests {
     fn un_ecran_branche_ne_prend_pas_le_son() {
         let mut m = Moteur::default();
         let p = profil(false);
-        m.examiner(&p, &vue(true, false, EN_PLACE), Motif::Appliquer);
-        let d = m.examiner(&p, &vue(true, true, ["casque", "chat", "mic", "webcam"]), Motif::Branchement);
+        m.examiner(&p, &vue(true, false, EN_PLACE), Motif::Appliquer, &RIEN);
+        let d = m.examiner(&p, &vue(true, true, ["casque", "chat", "mic", "webcam"]), Motif::Branchement, &RIEN);
         assert_eq!(ids(&d), [(Place::Sortie, "main")]);
     }
 
@@ -265,14 +293,14 @@ mod tests {
     fn un_choix_a_la_main_est_garde_en_mode_normal() {
         let mut m = Moteur::default();
         let p = profil(false);
-        m.examiner(&p, &vue(true, true, EN_PLACE), Motif::Appliquer);
+        m.examiner(&p, &vue(true, true, EN_PLACE), Motif::Appliquer, &RIEN);
         let main = ["casque", "chat", "mic", "webcam"];
-        assert!(m.examiner(&p, &vue(true, true, main), Motif::Changement).actions.is_empty());
+        assert!(m.examiner(&p, &vue(true, true, main), Motif::Changement, &RIEN).actions.is_empty());
         // Un autre branchement fait changer Windows : retour au choix fait à la main, pas au profil.
-        let d = m.examiner(&p, &vue(true, true, ["ecran", "chat", "mic", "webcam"]), Motif::Branchement);
+        let d = m.examiner(&p, &vue(true, true, ["ecran", "chat", "mic", "webcam"]), Motif::Branchement, &RIEN);
         assert_eq!(ids(&d), [(Place::Sortie, "casque")]);
         // Le casque choisi est débranché : retour au profil.
-        let d = m.examiner(&p, &vue(true, false, ["ecran", "chat", "mic", "webcam"]), Motif::Branchement);
+        let d = m.examiner(&p, &vue(true, false, ["ecran", "chat", "mic", "webcam"]), Motif::Branchement, &RIEN);
         assert_eq!(ids(&d), [(Place::Sortie, "main")]);
     }
 
@@ -280,11 +308,11 @@ mod tests {
     fn le_retour_de_l_appareil_efface_le_choix_a_la_main() {
         let mut m = Moteur::default();
         let p = profil(false);
-        m.examiner(&p, &vue(true, true, EN_PLACE), Motif::Appliquer);
+        m.examiner(&p, &vue(true, true, EN_PLACE), Motif::Appliquer, &RIEN);
         let sans = ["casque", "casque", "webcam", "webcam"];
-        m.examiner(&p, &vue(false, true, sans), Motif::Branchement);
-        m.examiner(&p, &vue(false, true, sans), Motif::Changement);
-        let d = m.examiner(&p, &vue(true, true, sans), Motif::Branchement);
+        m.examiner(&p, &vue(false, true, sans), Motif::Branchement, &RIEN);
+        m.examiner(&p, &vue(false, true, sans), Motif::Changement, &RIEN);
+        let d = m.examiner(&p, &vue(true, true, sans), Motif::Branchement, &RIEN);
         assert_eq!(ids(&d), [(Place::Sortie, "main"), (Place::SortieCom, "chat"), (Place::Micro, "mic")]);
     }
 
@@ -292,10 +320,10 @@ mod tests {
     fn revenir_a_la_main_au_profil_efface_l_ecart() {
         let mut m = Moteur::default();
         let p = profil(false);
-        m.examiner(&p, &vue(true, true, EN_PLACE), Motif::Appliquer);
-        m.examiner(&p, &vue(true, true, ["casque", "chat", "mic", "webcam"]), Motif::Changement);
-        m.examiner(&p, &vue(true, true, EN_PLACE), Motif::Changement);
-        let d = m.examiner(&p, &vue(true, true, ["ecran", "chat", "mic", "webcam"]), Motif::Branchement);
+        m.examiner(&p, &vue(true, true, EN_PLACE), Motif::Appliquer, &RIEN);
+        m.examiner(&p, &vue(true, true, ["casque", "chat", "mic", "webcam"]), Motif::Changement, &RIEN);
+        m.examiner(&p, &vue(true, true, EN_PLACE), Motif::Changement, &RIEN);
+        let d = m.examiner(&p, &vue(true, true, ["ecran", "chat", "mic", "webcam"]), Motif::Branchement, &RIEN);
         assert_eq!(ids(&d), [(Place::Sortie, "main")]);
     }
 
@@ -303,12 +331,12 @@ mod tests {
     fn le_mode_force_annule_et_le_signale() {
         let mut m = Moteur::default();
         let p = profil(true);
-        m.examiner(&p, &vue(true, true, EN_PLACE), Motif::Appliquer);
-        let d = m.examiner(&p, &vue(true, true, ["casque", "chat", "mic", "webcam"]), Motif::Changement);
+        m.examiner(&p, &vue(true, true, EN_PLACE), Motif::Appliquer, &RIEN);
+        let d = m.examiner(&p, &vue(true, true, ["casque", "chat", "mic", "webcam"]), Motif::Changement, &RIEN);
         assert_eq!(ids(&d), [(Place::Sortie, "main")]);
         assert_eq!(d.annules, [Place::Sortie]);
         // Un changement dû à un branchement s'annule sans message.
-        let d = m.examiner(&p, &vue(true, true, ["ecran", "chat", "mic", "webcam"]), Motif::Branchement);
+        let d = m.examiner(&p, &vue(true, true, ["ecran", "chat", "mic", "webcam"]), Motif::Branchement, &RIEN);
         assert_eq!(d.actions.len(), 1);
         assert!(d.annules.is_empty());
     }
@@ -318,11 +346,11 @@ mod tests {
         let mut m = Moteur::default();
         let p = profil(false);
         let main = ["casque", "chat", "mic", "webcam"];
-        assert!(m.examiner(&p, &vue(true, true, main), Motif::Reprise).actions.is_empty());
-        let d = m.examiner(&p, &vue(true, true, ["ecran", "chat", "mic", "webcam"]), Motif::Branchement);
+        assert!(m.examiner(&p, &vue(true, true, main), Motif::Reprise, &RIEN).actions.is_empty());
+        let d = m.examiner(&p, &vue(true, true, ["ecran", "chat", "mic", "webcam"]), Motif::Branchement, &RIEN);
         assert_eq!(ids(&d), [(Place::Sortie, "casque")]);
         // En mode forcé, le profil reste la règle.
-        let d = Moteur::default().examiner(&profil(true), &vue(true, true, main), Motif::Reprise);
+        let d = Moteur::default().examiner(&profil(true), &vue(true, true, main), Motif::Reprise, &RIEN);
         assert_eq!(ids(&d), [(Place::Sortie, "main")]);
     }
 

@@ -13,6 +13,7 @@ mod appli;
 #[allow(non_snake_case)]
 mod audio;
 mod demarrage;
+mod diffusion;
 mod fenetre;
 mod journal;
 mod maj;
@@ -102,8 +103,32 @@ fn etat() {
         profils::Lecture::Lus(r) => r,
         _ => Default::default(),
     };
-    match audio::Audio::ouvrir().and_then(|a| a.vue()) {
-        Ok(vue) => print!("{}", appli::decrire(&vue, &reglages)),
-        Err(e) => println!("audio indisponible : {e}"),
+    let audio = match audio::Audio::ouvrir() {
+        Ok(a) => a,
+        Err(e) => return println!("audio indisponible : {e}"),
+    };
+    let vue = match audio.vue() {
+        Ok(v) => v,
+        Err(e) => return println!("audio indisponible : {e}"),
+    };
+    print!("{}", appli::decrire(&vue, &reglages));
+    // Qui se sert de chaque appareil : c'est là que se voit une diffusion à distance.
+    println!("En cours d'utilisation");
+    for a in vue.sorties.iter().chain(&vue.entrees) {
+        let programmes = audio.utilisateurs(&a.id).unwrap_or_default();
+        if programmes.is_empty() {
+            continue;
+        }
+        let noms: Vec<_> =
+            programmes.iter().map(|p| if p.nom.is_empty() { format!("programme {}", p.numero) } else { p.nom.clone() }).collect();
+        let genre = if audio.virtuel(&a.id) { " (virtuel)" } else { "" };
+        println!("    {}{genre} : {}", a.nom, noms.join(", "));
+    }
+    let laissees = appli::places_laissees(&audio, &vue, &reglages);
+    if !laissees.is_empty() {
+        println!("Laissé à un autre logiciel");
+        for place in laissees {
+            println!("    {}", textes::place(place));
+        }
     }
 }

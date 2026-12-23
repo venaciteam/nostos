@@ -2,7 +2,7 @@
 //! l'audio. Rien ne tourne en boucle : Nostos dort jusqu'à ce que Windows le
 //! prévienne d'un changement.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -16,20 +16,21 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DispatchMessageW,
-    FindWindowW, GetCursorPos, GetMessageW, HICON, HMENU, IMAGE_ICON, KillTimer, LR_DEFAULTCOLOR, LoadImageW,
+    FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics, HICON, HMENU, IMAGE_ICON, KillTimer, LR_DEFAULTCOLOR, LoadImageW,
     MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PBT_APMRESUMEAUTOMATIC, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXICON, SM_CXSMICON, SYSTEM_METRICS_INDEX,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXICON, SM_CXSMICON, SM_REMOTESESSION, SYSTEM_METRICS_INDEX,
     SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
     TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_NULL,
     WM_POWERBROADCAST, WM_TIMER, WNDCLASSW,
 };
 use windows::core::{PCSTR, PCWSTR, w};
 
-use crate::audio::{Audio, Nouvelle, Refus};
+use crate::audio::{self, Audio, Nouvelle, Refus};
+use crate::diffusion::{self, Avis, Constat, Diffusion, Programme, Regard};
 use crate::journal::noter;
 use crate::maj::{self, Resultat};
 use crate::moteur::{GardeFou, Moteur, Motif, Vue, trouver};
-use crate::profils::{self, Lecture, Place, Reglages};
+use crate::profils::{self, Lecture, Place, Profil, Reglages};
 use crate::textes::{self, Message};
 use crate::{demarrage, large, notification};
 
@@ -53,6 +54,7 @@ const MIN_ABSENTS: usize = 2;
 const MIN_MAJ: usize = 3;
 const MIN_AUDIO: usize = 4;
 const MIN_TEMOIN: usize = 5;
+const MIN_DIFFUSION: usize = 6;
 
 /// Attente après la dernière nouvelle de Windows : un appareil branché en
 /// envoie plusieurs d'affilée.
@@ -78,6 +80,8 @@ const MAJ_REPORTEE: Duration = Duration::from_secs(600);
 const TEMOIN: Duration = Duration::from_secs(15);
 const NOUVEL_ESSAI_AUDIO: Duration = Duration::from_secs(10);
 const ESSAIS_AUDIO: u32 = 30;
+/// Session ouverte par le bureau à distance : prochain coup d'œil.
+const BUREAU_A_DISTANCE: Duration = Duration::from_secs(5);
 const ENTRE_DEUX_ANNULATIONS: Duration = Duration::from_secs(30);
 
 const CMD_REMETTRE: usize = 1;
@@ -113,6 +117,9 @@ struct Etat {
     essais_audio: u32,
     moteur: Moteur,
     garde_fou: GardeFou,
+    diffusion: Diffusion,
+    /// « Remettre le profil en place » : passe outre une diffusion en cours.
+    passer_outre: bool,
     /// Motif du prochain examen, s'il est imposé.
     motif_impose: Option<Motif>,
     premiere_nouvelle: Option<Instant>,
@@ -239,6 +246,8 @@ pub fn lancer(lancement: Lancement) {
                 essais_audio: 0,
                 moteur: Moteur::default(),
                 garde_fou: GardeFou::default(),
+                diffusion: Diffusion::default(),
+                passer_outre: false,
                 motif_impose: Some(if lancement.apres_maj { Motif::Reprise } else { Motif::Appliquer }),
                 premiere_nouvelle: None,
                 dernier_branchement: None,
@@ -353,6 +362,11 @@ fn minuterie_echue(e: &mut Etat, id: usize) {
     arreter(e, id);
     match id {
         MIN_EXAMEN => examiner(e),
+        // Un examen déjà prévu suffira.
+        MIN_DIFFUSION if e.premiere_nouvelle.is_none() => {
+            e.motif_impose.get_or_insert(Motif::Branchement);
+            examiner(e);
+        }
         MIN_ABSENTS => signaler_absents(e),
         MIN_MAJ => {
             // Une version déjà rapatriée attend peut-être la fermeture des réglages.
@@ -429,6 +443,15 @@ fn examiner(e: &mut Etat) {
         e.motif_impose = Some(motif);
         return;
     };
+    if unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0 {
+        // Bureau à distance de Windows : la session a ses propres appareils, et ceux du PC ont
+        // disparu. Tout est réexaminé au retour.
+        let motif = if motif == Motif::Changement { Motif::Branchement } else { motif };
+        e.motif_impose = Some(motif);
+        arreter(e, MIN_ABSENTS);
+        minuterie(e, MIN_DIFFUSION, BUREAU_A_DISTANCE);
+        return;
+    }
     let vue = match audio.vue() {
         Ok(v) => v,
         Err(erreur) => {
@@ -447,7 +470,10 @@ fn examiner(e: &mut Etat) {
     let absents = Moteur::absents(&profil, &vue);
     let en_pause = e.garde_fou.en_pause(maintenant) && motif != Motif::Appliquer;
     if !en_pause {
-        let decision = e.moteur.examiner(&profil, &vue, motif);
+        let passer_outre = std::mem::take(&mut e.passer_outre);
+        let ouverture = e.lancement.ouverture_de_session && e.lance_a.elapsed() < OUVERTURE;
+        let avis = suivre_diffusion(&mut e.diffusion, passer_outre, ouverture, audio, &profil, &vue, maintenant);
+        let decision = e.moteur.examiner(&profil, &vue, motif, &avis);
         // Dit au journal si Windows avait déjà tout remis avant Nostos.
         for place in e.absents.iter().filter(|p| !absents.contains(p)) {
             let a_remettre = decision.actions.iter().any(|a| a.place == *place);
@@ -462,7 +488,10 @@ fn examiner(e: &mut Etat) {
                 continue;
             }
             match audio.regler(action.place, &action.id) {
-                Ok(()) => noter(format!("{motif:?} : {place} → {nom}")),
+                Ok(()) => {
+                    e.diffusion.remise(action.place, Instant::now());
+                    noter(format!("{motif:?} : {place} → {nom}"));
+                }
                 Err(refus) => {
                     noter(format!("{motif:?} : {place} → {nom} : {refus}"));
                     if !e.refus_signale && !appareil_parti(audio, action.place, &action.id, refus) {
@@ -489,8 +518,94 @@ fn examiner(e: &mut Etat) {
         }
     }
 
+    match e.diffusion.prochain_examen() {
+        Some(delai) => minuterie(e, MIN_DIFFUSION, delai),
+        None => arreter(e, MIN_DIFFUSION),
+    }
     suivre_absents(e, absents);
     rafraichir(e);
+}
+
+/// Ce que `diffusion` a besoin de savoir du PC. La liste des programmes ouverts
+/// n'est lue qu'une fois par examen, et seulement si une place n'est pas en ordre.
+struct Terrain<'a> {
+    audio: &'a Audio,
+    vue: &'a Vue,
+    ouverts: OnceCell<Vec<Programme>>,
+}
+
+impl Regard for Terrain<'_> {
+    fn usage(&self, appareil: &str) -> Vec<Programme> {
+        let usage = self.audio.utilisateurs(appareil).unwrap_or_default();
+        match self.vue.entrees.iter().find(|a| a.id == appareil) {
+            None => usage,
+            Some(micro) => {
+                let sorties = self.vue.sorties.iter();
+                let sorties = sorties.map(|a| (a.nom.as_str(), self.audio.utilisateurs(&a.id).unwrap_or_default()));
+                diffusion::usage_d_un_micro(&micro.nom, usage, sorties)
+            }
+        }
+    }
+
+    fn ouverts(&self) -> Vec<Programme> {
+        self.ouverts.get_or_init(audio::programmes_ouverts).clone()
+    }
+
+    fn materiel(&self, appareil: &str) -> bool {
+        self.audio.materiel(appareil)
+    }
+}
+
+/// Places qu'un lancement de Nostos laisserait maintenant à un autre logiciel (`--etat`).
+pub fn places_laissees(audio: &Audio, vue: &Vue, reglages: &Reglages) -> Vec<Place> {
+    let terrain = Terrain { audio, vue, ouverts: OnceCell::new() };
+    let mut diffusion = Diffusion::default();
+    let Some(profil) = reglages.profil() else { return Vec::new() };
+    Place::TOUTES
+        .into_iter()
+        .filter(|place| {
+            let Some(voulu) = profil.appareil(*place) else { return false };
+            let cible = trouver(voulu, vue.appareils(*place));
+            let constat = Constat { defaut: vue.defaut(*place), cible: cible.as_deref(), ouverture: false };
+            // Sans l'appareil du profil, Nostos n'a de toute façon rien à remettre.
+            cible.is_some() && diffusion.suivre(*place, constat, &terrain, Instant::now()) == Avis::Tenue
+        })
+        .collect()
+}
+
+/// Repère les places qu'un logiciel de diffusion à distance tient, et le note au journal.
+fn suivre_diffusion(
+    diffusion: &mut Diffusion,
+    passer_outre: bool,
+    ouverture: bool,
+    audio: &Audio,
+    profil: &Profil,
+    vue: &Vue,
+    maintenant: Instant,
+) -> [Avis; 4] {
+    if passer_outre {
+        diffusion.oublier();
+        return Default::default();
+    }
+    let terrain = Terrain { audio, vue, ouverts: OnceCell::new() };
+    Place::TOUTES.map(|place| {
+        let Some(voulu) = profil.appareil(place) else { return Avis::Rien };
+        let cible = trouver(voulu, vue.appareils(place));
+        let tenait = diffusion.tient(place);
+        let constat = Constat { defaut: vue.defaut(place), cible: cible.as_deref(), ouverture };
+        let avis = diffusion.suivre(place, constat, &terrain, maintenant);
+        match (tenait, diffusion.tient(place)) {
+            (false, true) => {
+                let (id, nom) = vue.defaut(place).unwrap_or_default();
+                let noms: Vec<_> = terrain.usage(id).into_iter().map(|p| p.nom).collect();
+                let qui = if noms.is_empty() { "aucun programme visible".into() } else { noms.join(", ") };
+                noter(format!("appareil de diffusion, laissé en place : {} ({nom} ; {qui})", textes::place(place)));
+            }
+            (true, false) => noter(format!("fin de la diffusion : {}", textes::place(place))),
+            _ => {}
+        }
+        avis
+    })
 }
 
 /// L'appareil a pu être débranché entre la lecture et le réglage : ce n'est pas
@@ -681,7 +796,7 @@ fn icone_pour(aspect: Aspect) -> HICON {
 
 fn bulle(e: &Etat) -> String {
     let profil = e.reglages.profil();
-    textes::bulle(profil.map(|p| p.nom.as_str()), profil.is_some_and(|p| p.force), noms_absents(e).len())
+    textes::bulle(profil.map(|p| p.nom.as_str()), profil.is_some_and(|p| p.force), noms_absents(e).len(), e.diffusion.prochain_examen().is_some())
 }
 
 fn donnees_icone(e: &Etat) -> NOTIFYICONDATAW {
@@ -840,7 +955,10 @@ fn construire_menu(e: &Etat) -> Option<HMENU> {
 fn executer(choix: usize) {
     match choix {
         CMD_REMETTRE => {
-            avec_etat(appliquer);
+            avec_etat(|e| {
+                e.passer_outre = true;
+                appliquer(e);
+            });
         }
         CMD_FORCE => {
             avec_etat(|e| {

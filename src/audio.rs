@@ -8,16 +8,21 @@
 
 use std::ffi::c_void;
 
-use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::Devices::FunctionDiscovery::{PKEY_Device_EnumeratorName, PKEY_Device_FriendlyName};
+use windows::Win32::Foundation::{CloseHandle, PROPERTYKEY, S_OK};
 use windows::Win32::Media::Audio::{
-    DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole, IMMDevice, IMMDeviceEnumerator, IMMNotificationClient,
-    IMMNotificationClient_Impl, MMDeviceEnumerator, eCapture, eCommunications, eConsole, eMultimedia, eRender,
+    AudioSessionStateActive, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole, IAudioSessionControl2,
+    IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
+    MMDeviceEnumerator, eCapture, eCommunications, eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
-use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, PCWSTR, PWSTR, Result, implement, interface};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PCWSTR, PWSTR, Result, implement, interface};
 
+use crate::diffusion::Programme;
 use crate::moteur::Vue;
 use crate::profils::{Appareil, Place};
 
@@ -101,6 +106,54 @@ impl Audio {
         unsafe { self.enumerateur.GetDefaultAudioEndpoint(flux, role).and_then(|a| identifiant(&a)).ok() }
     }
 
+    /// Programmes qui se servent en ce moment de cet appareil, pour jouer un son
+    /// ou pour l'écouter : un logiciel de diffusion à distance écoute la sortie
+    /// qu'il envoie. Les sons de Windows ne comptent pas.
+    pub fn utilisateurs(&self, id: &str) -> Result<Vec<Programme>> {
+        let large = crate::large(id);
+        unsafe {
+            let appareil = self.enumerateur.GetDevice(PCWSTR(large.as_ptr()))?;
+            let gestion: IAudioSessionManager2 = appareil.Activate(CLSCTX_ALL, None)?;
+            let sessions = gestion.GetSessionEnumerator()?;
+            let mut programmes: Vec<Programme> = Vec::new();
+            for i in 0..sessions.GetCount()? {
+                // Une session peut se fermer pendant la lecture : elle est alors sautée.
+                let Ok(session) = sessions.GetSession(i).and_then(|s| s.cast::<IAudioSessionControl2>()) else { continue };
+                if session.GetState() != Ok(AudioSessionStateActive) || session.IsSystemSoundsSession() == S_OK {
+                    continue;
+                }
+                let Ok(numero) = session.GetProcessId() else { continue };
+                if numero != 0 && programmes.iter().all(|p| p.numero != numero) {
+                    let nom = session.GetSessionIdentifier().map(|t| nom_du_programme(&reprendre(t))).unwrap_or_default();
+                    programmes.push(Programme { numero, nom });
+                }
+            }
+            Ok(programmes)
+        }
+    }
+
+    /// Appareil relié au PC, et non créé par un logiciel. Faux si Windows ne le dit pas.
+    pub fn materiel(&self, id: &str) -> bool {
+        let origine = self.origine(id);
+        ["USB", "HDAUDIO", "BTH"].iter().any(|o| origine.starts_with(o))
+    }
+
+    /// Appareil créé par un logiciel, sans matériel derrière.
+    pub fn virtuel(&self, id: &str) -> bool {
+        ["ROOT", "SWD"].contains(&self.origine(id).as_str())
+    }
+
+    /// Ce qui a amené l'appareil dans Windows : USB, ROOT… Vide si Windows ne le dit pas.
+    fn origine(&self, id: &str) -> String {
+        let large = crate::large(id);
+        let origine = unsafe {
+            self.enumerateur
+                .GetDevice(PCWSTR(large.as_ptr()))
+                .and_then(|a| propriete(&a, &PKEY_Device_EnumeratorName))
+        };
+        origine.unwrap_or_default().to_uppercase()
+    }
+
     /// Change l'appareil par défaut, puis vérifie que Windows l'a pris.
     pub fn regler(&self, place: Place, id: &str) -> std::result::Result<(), Refus> {
         let large = crate::large(id);
@@ -170,11 +223,44 @@ fn identifiant(appareil: &IMMDevice) -> Result<String> {
 }
 
 fn nom(appareil: &IMMDevice) -> Result<String> {
+    propriete(appareil, &PKEY_Device_FriendlyName)
+}
+
+fn propriete(appareil: &IMMDevice, cle: &PROPERTYKEY) -> Result<String> {
     unsafe {
         let proprietes = appareil.OpenPropertyStore(STGM_READ)?;
-        let valeur = proprietes.GetValue(&PKEY_Device_FriendlyName)?;
+        let valeur = proprietes.GetValue(cle)?;
         Ok(reprendre(PropVariantToStringAlloc(&valeur)?))
     }
+}
+
+/// Tous les programmes ouverts, y compris ceux qui ont plus de droits que Nostos.
+pub fn programmes_ouverts() -> Vec<Programme> {
+    let mut programmes = Vec::new();
+    unsafe {
+        let Ok(liste) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return programmes };
+        let mut p = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut lu = Process32FirstW(liste, &mut p);
+        while lu.is_ok() {
+            let fin = p.szExeFile.iter().position(|c| *c == 0).unwrap_or(p.szExeFile.len());
+            let nom = String::from_utf16_lossy(&p.szExeFile[..fin]).to_lowercase();
+            programmes.push(Programme { numero: p.th32ProcessID, nom });
+            lu = Process32NextW(liste, &mut p);
+        }
+        let _ = CloseHandle(liste);
+    }
+    programmes
+}
+
+/// Le nom est lu dans l'identifiant de la session audio
+/// (« {appareil}|\Device\…\sunshine.exe%b{…} ») : le demander au programme échoue
+/// quand il a plus de droits que Nostos, ce qui est le cas des services de
+/// diffusion à distance.
+fn nom_du_programme(session: &str) -> String {
+    let chemin = session.split_once('|').map_or("", |(_, suite)| suite);
+    let chemin = chemin.rsplit_once("%b").map_or(chemin, |(avant, _)| avant);
+    let nom = chemin.rsplit('\\').next().unwrap_or_default();
+    if nom.starts_with('#') { String::new() } else { nom.to_lowercase() }
 }
 
 #[implement(IMMNotificationClient)]
@@ -212,6 +298,14 @@ impl IMMNotificationClient_Impl for Ecoute_Impl {
 mod tests {
     use super::*;
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+
+    #[test]
+    fn nom_du_programme_dans_l_identifiant_de_session() {
+        let id = r"{0.0.0.00000000}.{a72b1a41}|\Device\HarddiskVolume4\Program Files\Apollo\Sunshine.exe%b{00000000-0000}";
+        assert_eq!(nom_du_programme(id), "sunshine.exe");
+        assert_eq!(nom_du_programme("{0.0.0.00000000}.{a72b1a41}|#%b{A9EF3FD9-4240}"), "");
+        assert_eq!(nom_du_programme(""), "");
+    }
 
     /// Règle chaque place sur l'appareil qui y est déjà : rien ne change, mais
     /// l'interface non documentée est vraiment appelée.
