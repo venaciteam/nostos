@@ -31,6 +31,12 @@ Windows change parfois tout seul la sortie audio ou le micro par défaut : au d�
 - Windows ne propose pas de moyen officiel de changer l'appareil par défaut. Nostos emploie la même fonction que le panneau Son, que Microsoft ne documente pas.
 - Les réglages et le journal restent sur le PC, dans `%APPDATA%\Nostos`. Nostos ne se connecte à Internet que pour chercher ses mises à jour sur GitHub.
 
+## Signaler un problème
+
+Les bugs et les idées sont les bienvenus dans les [issues](../../issues) du dépôt (un compte GitHub est nécessaire, et une issue est publique). Indiquer la version de Nostos et celle de Windows.
+
+Sans compte GitHub, ou pour un message privé : contact@vena.city.
+
 ## Fabriquer Nostos
 
 Rust et les outils C++ de Visual Studio suffisent : `cargo build --release`. L'interface des réglages est faite avec [Slint](https://slint.dev), l'installateur et les mises à jour avec [Velopack](https://velopack.io).
