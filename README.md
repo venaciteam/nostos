@@ -1,6 +1,13 @@
-<img src="assets/logo/nostos-256.png" alt="" width="96">
+<p align="center">
+  <img src="assets/logo/nostos-512.png" alt="Logo de Nostos" width="112">
+</p>
 
-# Nostos
+<h1 align="center">Nostos</h1>
+
+<p align="center">
+  <strong>Windows change votre son. Nostos le remet.</strong><br>
+  Windows 10 et 11
+</p>
 
 Windows change parfois tout seul la sortie audio ou le micro par défaut : au démarrage, ou quand un écran, un casque ou une console est branché. Nostos remet les bons.
 
