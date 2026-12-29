@@ -25,12 +25,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCSTR, PCWSTR, w};
 
+use crate::affectations::{self, Oreilles};
 use crate::audio::{self, Audio, Nouvelle, Refus};
 use crate::diffusion::{self, Avis, Constat, Diffusion, Programme, Regard};
 use crate::journal::noter;
 use crate::maj::{self, Resultat};
 use crate::moteur::{GardeFou, Moteur, Motif, Vue, trouver};
 use crate::profils::{self, Lecture, Place, Profil, Reglages};
+use crate::regles::{self, Affectations, Geste, Sens};
 use crate::textes::{self, Message};
 use crate::{demarrage, large, notification};
 
@@ -45,6 +47,8 @@ const MSG_RELIRE: u32 = WM_APP + 4;
 const MSG_OUVRIR: u32 = WM_APP + 5;
 const MSG_REMETTRE_ICONE: u32 = WM_APP + 6;
 const MSG_MESSAGE_PERDU: u32 = WM_APP + 7;
+/// Un programme commence à se servir du son.
+const MSG_SON: u32 = WM_APP + 8;
 
 /// Icône choisie au clavier (`NIN_SELECT | NINF_KEY`).
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
@@ -55,6 +59,7 @@ const MIN_MAJ: usize = 3;
 const MIN_AUDIO: usize = 4;
 const MIN_TEMOIN: usize = 5;
 const MIN_DIFFUSION: usize = 6;
+const MIN_REGLES: usize = 7;
 
 /// Attente après la dernière nouvelle de Windows : un appareil branché en
 /// envoie plusieurs d'affilée.
@@ -82,6 +87,12 @@ const NOUVEL_ESSAI_AUDIO: Duration = Duration::from_secs(10);
 const ESSAIS_AUDIO: u32 = 30;
 /// Session ouverte par le bureau à distance : prochain coup d'œil.
 const BUREAU_A_DISTANCE: Duration = Duration::from_secs(5);
+/// Un programme qui s'ouvre crée souvent plusieurs sons d'affilée. Court : plus la règle
+/// arrive tôt, moins le son se fait entendre ailleurs.
+const REPOS_REGLES: Duration = Duration::from_millis(150);
+/// Windows refuse un programme dont le son n'est pas encore prêt : nouveaux essais.
+const NOUVEL_ESSAI_REGLES: Duration = Duration::from_secs(1);
+const ESSAIS_REGLES: u32 = 5;
 const ENTRE_DEUX_ANNULATIONS: Duration = Duration::from_secs(30);
 
 const CMD_REMETTRE: usize = 1;
@@ -118,6 +129,13 @@ struct Etat {
     moteur: Moteur,
     garde_fou: GardeFou,
     diffusion: Diffusion,
+    /// Ce que Nostos a demandé à Windows de garder pour des logiciels.
+    affectations: Affectations,
+    oreilles: Oreilles,
+    garde_fou_regles: GardeFou,
+    /// Règles à examiner bientôt, et pourquoi.
+    regles_a_voir: Option<Motif>,
+    essais_regles: u32,
     /// « Remettre le profil en place » : passe outre une diffusion en cours.
     passer_outre: bool,
     /// Motif du prochain examen, s'il est imposé.
@@ -247,6 +265,11 @@ pub fn lancer(lancement: Lancement) {
                 moteur: Moteur::default(),
                 garde_fou: GardeFou::default(),
                 diffusion: Diffusion::default(),
+                affectations: Affectations::lire(),
+                oreilles: Oreilles::default(),
+                garde_fou_regles: GardeFou::default(),
+                regles_a_voir: None,
+                essais_regles: 0,
                 passer_outre: false,
                 motif_impose: Some(if lancement.apres_maj { Motif::Reprise } else { Motif::Appliquer }),
                 premiere_nouvelle: None,
@@ -316,6 +339,12 @@ unsafe extern "system" fn procedure(fenetre: HWND, msg: u32, wparam: WPARAM, lpa
         MSG_AUDIO => {
             avec_etat(|e| nouvelle_audio(e, wparam.0 == 1));
         }
+        MSG_SON => {
+            avec_etat(|e| {
+                e.essais_regles = 0;
+                prevoir_regles(e, Motif::Changement, REPOS_REGLES);
+            });
+        }
         MSG_ICONE => {
             if matches!((lparam.0 & 0xFFFF) as u32, NIN_SELECT | NIN_KEYSELECT | WM_CONTEXTMENU) {
                 ouvrir_menu(fenetre);
@@ -367,6 +396,7 @@ fn minuterie_echue(e: &mut Etat, id: usize) {
             e.motif_impose.get_or_insert(Motif::Branchement);
             examiner(e);
         }
+        MIN_REGLES => examiner_regles(e),
         MIN_ABSENTS => signaler_absents(e),
         MIN_MAJ => {
             // Une version déjà rapatriée attend peut-être la fermeture des réglages.
@@ -463,6 +493,7 @@ fn examiner(e: &mut Etat) {
     };
     let Some(profil) = e.reglages.profil().cloned() else {
         e.absents.clear();
+        examiner_regles_pour(e, motif, &vue);
         rafraichir(e);
         return;
     };
@@ -523,7 +554,167 @@ fn examiner(e: &mut Etat) {
         None => arreter(e, MIN_DIFFUSION),
     }
     suivre_absents(e, absents);
+    examiner_regles_pour(e, motif, &vue);
     rafraichir(e);
+}
+
+// ---------------------------------------------------------------------------
+// Règles par logiciel
+// ---------------------------------------------------------------------------
+
+fn prevoir_regles(e: &mut Etat, motif: Motif, delai: Duration) {
+    // Un motif plus fort déjà prévu reste dû.
+    if e.regles_a_voir.is_none_or(|m| m == Motif::Changement) {
+        e.regles_a_voir = Some(motif);
+    }
+    minuterie(e, MIN_REGLES, delai);
+}
+
+fn examiner_regles(e: &mut Etat) {
+    let motif = e.regles_a_voir.take().unwrap_or(Motif::Changement);
+    if unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0 {
+        return;
+    }
+    let Some(vue) = e.audio.as_ref().and_then(|a| a.vue().ok()) else { return };
+    examiner_regles_pour(e, motif, &vue);
+}
+
+fn examiner_regles_pour(e: &mut Etat, motif: Motif, vue: &Vue) {
+    let Some(audio) = &e.audio else { return };
+    let (nom, force, regles) =
+        e.reglages.profil().map(|p| (p.nom.clone(), p.force, p.logiciels.clone())).unwrap_or_default();
+    // Sans règle, il peut rester un réglage à retirer d'un logiciel encore fermé.
+    if regles.is_empty() && e.affectations.est_vide() {
+        e.oreilles.fermer();
+        return;
+    } else {
+        let adresse = e.fenetre.0 as isize;
+        e.oreilles.suivre(audio.enumerateur(), vue, move || poster(adresse, MSG_SON, 0));
+    }
+    let maintenant = Instant::now();
+    // Après une mise à jour de Nostos, un choix fait à la main reste respecté.
+    let motif = if motif == Motif::Reprise { Motif::Changement } else { motif };
+    if e.garde_fou_regles.en_pause(maintenant) && motif != Motif::Appliquer {
+        return;
+    }
+    let usages = affectations::usages(audio.enumerateur(), vue);
+    let gestes = e.affectations.examiner(&regles, force, vue, &usages, motif);
+    let avant = e.affectations.clone();
+    let (mut pas_prets, mut refuse, mut annule, mut bras_de_fer) = (false, false, None, false);
+    for geste in gestes {
+        let quoi = decrire_geste(&geste, vue);
+        if e.lancement.a_blanc {
+            noter(format!("à blanc, {motif:?} : {quoi}"));
+            continue;
+        }
+        let resultat = match &geste {
+            Geste::Poser { numero, pose, .. } => affectations::poser(*numero, pose),
+            Geste::Retirer { numero, pose } => affectations::retirer(*numero, pose.sens),
+            Geste::Oublier { .. } => Ok(()),
+        };
+        match resultat {
+            Ok(()) => {
+                noter(format!("{motif:?} : {quoi}"));
+                match geste {
+                    Geste::Poser { pose, reprise, .. } => {
+                        if reprise && motif == Motif::Changement {
+                            bras_de_fer |= e.garde_fou_regles.noter(maintenant);
+                            if force {
+                                annule = Some(regles::regle_de(&regles, &pose.chemin).map(|r| r.nom.clone()).unwrap_or_default());
+                            }
+                        }
+                        e.affectations.noter(pose);
+                    }
+                    Geste::Retirer { pose, .. } | Geste::Oublier { pose } => e.affectations.retirer(&pose),
+                }
+            }
+            Err(refus) if affectations::pas_pret(refus) => pas_prets = true,
+            Err(refus) => {
+                noter(format!("{motif:?} : {quoi} : {refus}"));
+                refuse |= matches!(refus, Refus::Interface(_));
+            }
+        }
+    }
+    if e.affectations != avant
+        && let Err(erreur) = e.affectations.enregistrer()
+    {
+        noter(format!("affectations non enregistrées : {erreur}"));
+    }
+    if pas_prets && e.essais_regles < ESSAIS_REGLES {
+        e.essais_regles += 1;
+        prevoir_regles(e, motif, NOUVEL_ESSAI_REGLES);
+    }
+    if refuse && !e.refus_signale {
+        e.refus_signale = true;
+        notifier(e, textes::refus_de_windows());
+        chercher_maj(e);
+    } else if bras_de_fer {
+        noter("pause des règles : un autre logiciel change sans cesse les appareils");
+        notifier(e, textes::bras_de_fer());
+    } else if let Some(logiciel) = annule
+        && e.derniere_annulation.is_none_or(|t| maintenant.duration_since(t) > ENTRE_DEUX_ANNULATIONS)
+    {
+        e.derniere_annulation = Some(maintenant);
+        notifier(e, textes::regle_remise(&logiciel, &nom));
+    }
+}
+
+fn decrire_geste(geste: &Geste, vue: &Vue) -> String {
+    let (pose, suite) = match geste {
+        Geste::Poser { pose, .. } => {
+            let appareils = if pose.sens == Sens::Sortie { &vue.sorties } else { &vue.entrees };
+            (pose, appareils.iter().find(|a| a.id == pose.id).map_or(pose.id.clone(), |a| a.nom.clone()))
+        }
+        Geste::Retirer { pose, .. } => (pose, "appareil par défaut".into()),
+        Geste::Oublier { pose } => (pose, "choix fait dans Windows, laissé".into()),
+    };
+    let fichier = pose.chemin.rsplit('\\').next().unwrap_or_default();
+    format!("{fichier}, {} → {suite}", if pose.sens == Sens::Sortie { "sortie" } else { "micro" })
+}
+
+/// Désinstallation : Windows ne garde plus rien de ce que Nostos a posé.
+pub fn rendre_les_logiciels() {
+    let a_rendre = Affectations::lire();
+    crate::ouvrir_com(windows::Win32::System::Com::COINIT_MULTITHREADED);
+    if let Ok(audio) = Audio::ouvrir()
+        && let Ok(vue) = audio.vue()
+    {
+        let usages = affectations::usages(audio.enumerateur(), &vue);
+        for geste in a_rendre.examiner(&[], false, &vue, &usages, Motif::Appliquer) {
+            if let Geste::Retirer { numero, pose } = geste {
+                let _ = affectations::retirer(numero, pose.sens);
+            }
+        }
+    }
+    a_rendre.poses().iter().for_each(affectations::oublier);
+}
+
+/// Règles du profil, et ce que Windows garde pour les logiciels ouverts (`--etat`).
+pub fn decrire_regles(audio: &Audio, vue: &Vue, reglages: &Reglages) -> String {
+    let mut s = String::new();
+    let regles = reglages.profil().map(|p| p.logiciels.as_slice()).unwrap_or_default();
+    if !regles.is_empty() {
+        s += "Règles par logiciel\n";
+    }
+    for r in regles {
+        let noms = Sens::TOUS.map(|sens| r.appareil(sens).map_or("-", |a| a.nom.as_str()));
+        s += &format!("    {} ({}) : sortie {}, micro {}\n", r.nom, r.chemin, noms[0], noms[1]);
+    }
+    let usages = affectations::usages(audio.enumerateur(), vue);
+    if !usages.is_empty() {
+        s += "Logiciels qui ont un son ouvert\n";
+    }
+    for u in usages {
+        let sens = if u.sens == Sens::Sortie { "sortie" } else { "micro" };
+        let appareils = if u.sens == Sens::Sortie { &vue.sorties } else { &vue.entrees };
+        let garde = match &u.actuel {
+            None => "par défaut",
+            Some(id) => appareils.iter().find(|a| a.id == *id).map_or(id.as_str(), |a| a.nom.as_str()),
+        };
+        let regle = regles::regle_de(regles, &u.chemin).map(|r| format!("   [règle : {}]", r.nom)).unwrap_or_default();
+        s += &format!("    {} ({}), {sens} : {garde}{regle}\n", u.chemin, u.numero);
+    }
+    s
 }
 
 /// Ce que `diffusion` a besoin de savoir du PC. La liste des programmes ouverts
@@ -665,18 +856,30 @@ fn relire_reglages(e: &mut Etat) {
     e.reglages = neufs;
     let apres = e.reglages.profil().cloned();
     // Un simple changement de nom ne remet pas le son en place.
+    let logiciels = avant.as_ref().map(|p| &p.logiciels) != apres.as_ref().map(|p| &p.logiciels);
     let meme = match (&avant, &apres) {
         (Some(a), Some(b)) => Place::TOUTES.iter().all(|p| a.appareil(*p) == b.appareil(*p)) && a.force == b.force,
         (None, None) => true,
         _ => false,
     };
-    if meme { rafraichir(e) } else { appliquer(e) }
+    if !meme {
+        appliquer(e);
+    } else {
+        // Les appareils par défaut n'ont pas à bouger pour une règle.
+        if logiciels {
+            e.essais_regles = 0;
+            prevoir_regles(e, Motif::Appliquer, Duration::from_millis(10));
+        }
+        rafraichir(e);
+    }
 }
 
 /// Remet le profil actif en entier.
 fn appliquer(e: &mut Etat) {
     e.motif_impose = Some(Motif::Appliquer);
     e.garde_fou.oublier();
+    e.garde_fou_regles.oublier();
+    e.essais_regles = 0;
     e.refus_signale = false;
     examiner(e);
 }

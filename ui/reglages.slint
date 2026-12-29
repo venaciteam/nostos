@@ -20,6 +20,21 @@ export struct LigneProfil {
     force: bool,
 }
 
+export struct LigneRegle {
+    nom: string,
+    detail: string,
+    sorties: [string],
+    rang-sortie: int,
+    micros: [string],
+    rang-micro: int,
+}
+
+export struct LigneLogiciel {
+    nom: string,
+    chemin: string,
+    son: bool,
+}
+
 component Titre inherits Text {
     font-size: 15px;
     font-weight: 600;
@@ -65,6 +80,163 @@ component Interrupteur inherits HorizontalLayout {
     changed coche => { bouton.checked = root.coche; }
 }
 
+// Une ligne à cliquer, ou à choisir au clavier.
+component LigneAChoisir inherits Rectangle {
+    in property <string> nom;
+    in property <string> detail;
+    in property <string> marque;
+    callback choisie();
+    height: 40px;
+    border-radius: 6px;
+    background: zone.has-hover ? Palette.foreground.with-alpha(0.06) : transparent;
+    border-width: touche.has-focus ? 2px : 0px;
+    border-color: Palette.accent-background;
+    accessible-role: button;
+    accessible-label: root.nom + (root.marque != "" ? ", " + root.marque : "");
+    accessible-action-default => { root.choisie(); }
+    touche := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Return || e.text == Key.Space) {
+                root.choisie();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    zone := TouchArea { clicked => { root.choisie(); } }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 12px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            Text { text: root.nom; font-size: 13px; color: Palette.foreground; overflow: elide; }
+            Text { text: root.detail; font-size: 11px; color: Palette.foreground; opacity: 0.7; overflow: elide; }
+        }
+        if root.marque != "": Text {
+            text: root.marque;
+            font-size: 11px;
+            color: Palette.foreground;
+            opacity: 0.7;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component CarteLogiciels inherits Carte {
+    in property <[LigneRegle]> regles;
+    in property <[LigneLogiciel]> ouverts;
+    in-out property <bool> ajout;
+    callback choisir-sortie(int, int);
+    callback choisir-micro(int, int);
+    callback retirer(int);
+    callback ajouter-ouvert(int);
+    callback parcourir(bool);
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 14px;
+        VerticalLayout {
+            spacing: 2px;
+            Text { text: "Logiciels"; font-size: 13px; font-weight: 600; color: Palette.foreground; }
+            Aide {
+                text: "Donner à un logiciel sa propre sortie ou son propre micro. Les autres suivent les appareils ci-dessus. Un dossier vaut pour tous les logiciels qu'il contient : une bibliothèque de jeux, par exemple.";
+            }
+        }
+        for r[i] in root.regles: VerticalLayout {
+            spacing: 8px;
+            Rectangle { height: 1px; background: Palette.foreground.with-alpha(0.09); }
+            HorizontalLayout {
+                spacing: 12px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 2px;
+                    Text { text: r.nom; font-size: 13px; color: Palette.foreground; overflow: elide; }
+                    Text { text: r.detail; font-size: 11px; color: Palette.foreground; opacity: 0.7; overflow: elide; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Button {
+                        text: "Retirer";
+                        accessible-label: "Retirer " + r.nom;
+                        clicked => { root.retirer(i); }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                VerticalLayout {
+                    // Même point de départ pour les deux : elles se partagent la largeur à parts égales.
+                    min-width: 180px;
+                    preferred-width: 180px;
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    Aide { text: "Sortie"; }
+                    ComboBox {
+                        accessible-label: "Sortie de " + r.nom;
+                        model: r.sorties;
+                        current-index: r.rang-sortie;
+                        selected => { root.choisir-sortie(i, self.current-index); }
+                    }
+                }
+                VerticalLayout {
+                    // Même point de départ pour les deux : elles se partagent la largeur à parts égales.
+                    min-width: 180px;
+                    preferred-width: 180px;
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    Aide { text: "Micro"; }
+                    ComboBox {
+                        accessible-label: "Micro de " + r.nom;
+                        model: r.micros;
+                        current-index: r.rang-micro;
+                        selected => { root.choisir-micro(i, self.current-index); }
+                    }
+                }
+            }
+        }
+        if root.ajout: Rectangle {
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: Palette.foreground.with-alpha(0.15);
+            background: Palette.background;
+            VerticalLayout {
+                padding: 10px;
+                spacing: 8px;
+                Text { text: "Logiciels ouverts"; font-size: 12px; font-weight: 600; color: Palette.foreground; }
+                if root.ouverts.length == 0: Aide { text: "Aucun autre logiciel ouvert."; }
+                if root.ouverts.length > 0: ScrollView {
+                    height: min(5, root.ouverts.length) * 42px;
+                    VerticalLayout {
+                        alignment: start;
+                        spacing: 2px;
+                        for o[i] in root.ouverts: LigneAChoisir {
+                            nom: o.nom;
+                            detail: o.chemin;
+                            marque: o.son ? "Utilise le son" : "";
+                            choisie => { root.ajouter-ouvert(i); }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    Button { text: "Annuler"; clicked => { root.ajout = false; } }
+                    Button { text: "Choisir un fichier…"; clicked => { root.parcourir(false); } }
+                }
+            }
+        }
+        if !root.ajout: HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+            Button { text: "Ajouter un dossier…"; clicked => { root.parcourir(true); } }
+            Button { text: "Ajouter un logiciel"; clicked => { root.ajout = true; } }
+        }
+    }
+}
+
 export component FenetreReglages inherits Window {
     title: "Réglages de Nostos";
     icon: @image-url("../assets/logo/nostos-256.png");
@@ -78,6 +250,9 @@ export component FenetreReglages inherits Window {
     in property <[LigneProfil]> profils;
     in property <int> choisi;
     in property <[Choix]> choix;
+    in property <[LigneRegle]> regles;
+    in property <[LigneLogiciel]> ouverts;
+    in-out property <bool> ajout: false;
     in-out property <string> nom;
     in property <bool> force;
     in property <bool> demarrage;
@@ -93,6 +268,11 @@ export component FenetreReglages inherits Window {
     callback renommer(string);
     callback choisir-appareil(int, int);
     callback reprendre-windows();
+    callback choisir-sortie-logiciel(int, int);
+    callback choisir-micro-logiciel(int, int);
+    callback retirer-logiciel(int);
+    callback ajouter-ouvert(int);
+    callback parcourir(bool);
     callback regler-force(bool);
     callback regler-demarrage(bool);
     callback regler-messages(bool);
@@ -100,7 +280,7 @@ export component FenetreReglages inherits Window {
 
     property <bool> confirmer: false;
     property <bool> choisi-actif: root.choisi >= 0 && root.choisi < root.profils.length && root.profils[root.choisi].actif;
-    changed choisi => { root.confirmer = false; }
+    changed choisi => { root.confirmer = false; root.ajout = false; }
 
     HorizontalLayout {
         // Les profils.
@@ -232,6 +412,17 @@ export component FenetreReglages inherits Window {
                                 }
                             }
                         }
+                    }
+
+                    CarteLogiciels {
+                        regles: root.regles;
+                        ouverts: root.ouverts;
+                        ajout <=> root.ajout;
+                        choisir-sortie(i, n) => { root.choisir-sortie-logiciel(i, n); }
+                        choisir-micro(i, n) => { root.choisir-micro-logiciel(i, n); }
+                        retirer(i) => { root.retirer-logiciel(i); }
+                        ajouter-ouvert(i) => { root.ajouter-ouvert(i); }
+                        parcourir(dossier) => { root.parcourir(dossier); }
                     }
 
                     Carte {

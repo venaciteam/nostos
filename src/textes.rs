@@ -112,6 +112,18 @@ pub fn changement_annule(place_changee: Place, profil: &str) -> Message {
     )
 }
 
+pub fn regle_remise(logiciel: &str, profil: &str) -> Message {
+    message(
+        "annule",
+        "Changement annulé par le mode forcé",
+        format!(
+            "{} : l'appareil du profil « {} » a été remis. Pour en changer, modifier le profil ou couper le mode forcé.",
+            raccourcir(logiciel, 60),
+            raccourcir(profil, 40)
+        ),
+    )
+}
+
 pub fn bras_de_fer() -> Message {
     message(
         "pause",
@@ -168,6 +180,7 @@ mod tests {
         for m in [
             appareils_absents(&[long.clone(), long.clone(), long.clone()]),
             changement_annule(Place::MicroCom, &long),
+            regle_remise(&long, &long),
             bras_de_fer(),
             refus_de_windows(),
             audio_indisponible(),

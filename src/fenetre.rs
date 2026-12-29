@@ -13,9 +13,12 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow};
 use windows::core::{PCWSTR, w};
 
+use crate::affectations;
 use crate::audio::Audio;
+use crate::logiciels::{self, Noms, Ouvert};
 use crate::moteur::{Vue, trouver};
-use crate::profils::{Appareil, Lecture, Place, Profil, Reglages};
+use crate::profils::{Appareil, Lecture, Place, Profil, Regle, Reglages};
+use crate::regles::{self, Sens};
 use crate::{appli, demarrage, textes};
 
 slint::include_modules!();
@@ -48,6 +51,9 @@ struct Controle {
     choix: Rc<VecModel<Choix>>,
     /// Profils affichés, pour ne redessiner la liste que si elle change.
     lignes: Vec<LigneProfil>,
+    regles: Rc<VecModel<LigneRegle>>,
+    ouverts: Vec<Ouvert>,
+    noms: Noms,
 }
 
 fn aide(place: Place) -> &'static str {
@@ -87,6 +93,32 @@ fn options(voulu: Option<&Appareil>, presents: &[Appareil]) -> (Vec<String>, usi
             (noms, rang, true)
         }
     }
+}
+
+fn modele(noms: Vec<String>) -> ModelRc<SharedString> {
+    ModelRc::new(VecModel::from(noms.into_iter().map(SharedString::from).collect::<Vec<_>>()))
+}
+
+fn ligne_de_regle(r: &Regle, vue: &Vue) -> LigneRegle {
+    let (sorties, rang_sortie, _) = options(r.sortie.as_ref(), &vue.sorties);
+    let (micros, rang_micro, _) = options(r.micro.as_ref(), &vue.entrees);
+    LigneRegle {
+        nom: r.nom.as_str().into(),
+        detail: if r.dossier { format!("Dossier : {}", r.chemin) } else { r.chemin.clone() }.into(),
+        sorties: modele(sorties),
+        rang_sortie: rang_sortie as i32,
+        micros: modele(micros),
+        rang_micro: rang_micro as i32,
+    }
+}
+
+fn memes_lignes(a: &LigneRegle, b: &LigneRegle) -> bool {
+    a.nom == b.nom
+        && a.detail == b.detail
+        && a.rang_sortie == b.rang_sortie
+        && a.rang_micro == b.rang_micro
+        && a.sorties.iter().eq(b.sorties.iter())
+        && a.micros.iter().eq(b.micros.iter())
 }
 
 impl Controle {
@@ -169,6 +201,78 @@ impl Controle {
             }
             self.choix.insert(i, ligne);
         }
+        self.afficher_regles();
+    }
+
+    fn afficher_regles(&mut self) {
+        let regles = self.reglages.profils.get(self.choisi).map(|p| p.logiciels.as_slice()).unwrap_or_default();
+        while self.regles.row_count() > regles.len() {
+            self.regles.remove(self.regles.row_count() - 1);
+        }
+        for (i, r) in regles.iter().enumerate() {
+            let ligne = ligne_de_regle(r, &self.vue);
+            match self.regles.row_data(i) {
+                Some(ancienne) if memes_lignes(&ancienne, &ligne) => continue,
+                // Recréée, comme pour les appareils : la liste reprend le rang voulu.
+                Some(_) => drop(self.regles.remove(i)),
+                None => {}
+            }
+            self.regles.insert(i, ligne);
+        }
+    }
+
+    /// Logiciels proposés, relus seulement quand la liste est à l'écran.
+    fn afficher_ouverts(&mut self) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        if !ui.get_ajout() {
+            return;
+        }
+        let usages = self.audio.as_ref().map(|a| affectations::usages(a.enumerateur(), &self.vue)).unwrap_or_default();
+        let regles = self.reglages.profils.get(self.choisi).map(|p| p.logiciels.as_slice()).unwrap_or_default();
+        let mut ouverts = logiciels::ouverts(&usages, &mut self.noms);
+        ouverts.retain(|o| !regles::deja_la(regles, &o.chemin, false));
+        if ouverts == self.ouverts && ui.get_ouverts().row_count() == ouverts.len() {
+            return;
+        }
+        let lignes: Vec<LigneLogiciel> = ouverts
+            .iter()
+            .map(|o| LigneLogiciel { nom: o.nom.as_str().into(), chemin: o.chemin.as_str().into(), son: o.son })
+            .collect();
+        ui.set_ouverts(ModelRc::new(VecModel::from(lignes)));
+        self.ouverts = ouverts;
+    }
+
+    fn ajouter_regle(&mut self, chemin: String, dossier: bool) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_ajout(false);
+        }
+        let nom = if dossier { regles::nom_du_dossier(&chemin) } else { self.noms.nom(&chemin) };
+        self.modifier_profil(|p, _| {
+            if !regles::deja_la(&p.logiciels, &chemin, dossier) {
+                p.logiciels.push(Regle { nom, chemin, dossier, sortie: None, micro: None });
+            }
+        });
+    }
+
+    fn regler_logiciel(&mut self, i: usize, sens: Sens, rang: usize) {
+        // Déjà affiché : noté pour ne pas recréer la ligne sous le clavier.
+        if let Some(mut ligne) = self.regles.row_data(i) {
+            match sens {
+                Sens::Sortie => ligne.rang_sortie = rang as i32,
+                Sens::Micro => ligne.rang_micro = rang as i32,
+            }
+            self.regles.set_row_data(i, ligne);
+        }
+        self.modifier_profil(|p, vue| {
+            let Some(r) = p.logiciels.get_mut(i) else { return };
+            let presents = if sens == Sens::Sortie { &vue.sorties } else { &vue.entrees };
+            match rang {
+                0 => r.regler(sens, None),
+                n if n <= presents.len() => r.regler(sens, Some(presents[n - 1].clone())),
+                // L'appareil absent, déjà dans la règle.
+                _ => {}
+            }
+        });
     }
 
     fn renommer(&mut self, nom: String) {
@@ -200,6 +304,8 @@ pub fn lancer() {
     ui.set_version(textes::version().into());
     let choix = Rc::new(VecModel::<Choix>::default());
     ui.set_choix(ModelRc::from(choix.clone()));
+    let regles = Rc::new(VecModel::<LigneRegle>::default());
+    ui.set_regles(ModelRc::from(regles.clone()));
 
     let mut c = Controle {
         ui: ui.as_weak(),
@@ -209,6 +315,9 @@ pub fn lancer() {
         choisi: 0,
         choix,
         lignes: Vec::new(),
+        regles,
+        ouverts: Vec::new(),
+        noms: Noms::default(),
     };
     c.lire_audio();
     match Reglages::lire() {
@@ -304,6 +413,41 @@ pub fn lancer() {
             });
         }
     });
+    ui.on_choisir_sortie_logiciel({
+        let c = c.clone();
+        move |i, rang| c.borrow_mut().regler_logiciel(i as usize, Sens::Sortie, rang as usize)
+    });
+    ui.on_choisir_micro_logiciel({
+        let c = c.clone();
+        move |i, rang| c.borrow_mut().regler_logiciel(i as usize, Sens::Micro, rang as usize)
+    });
+    ui.on_retirer_logiciel({
+        let c = c.clone();
+        move |i| {
+            c.borrow_mut().modifier_profil(|p, _| {
+                if (i as usize) < p.logiciels.len() {
+                    p.logiciels.remove(i as usize);
+                }
+            })
+        }
+    });
+    ui.on_ajouter_ouvert({
+        let c = c.clone();
+        move |i| {
+            let mut c = c.borrow_mut();
+            if let Some(o) = c.ouverts.get(i as usize).cloned() {
+                c.ajouter_regle(o.chemin, false);
+            }
+        }
+    });
+    // Le choix fait dans la fenêtre de Windows revient par un message : elle vit sur un autre fil.
+    let (envoi, recu) = std::sync::mpsc::channel::<(String, bool)>();
+    ui.on_parcourir(move |dossier| {
+        let envoi = envoi.clone();
+        logiciels::demander(dossier, TITRE, move |chemin| {
+            let _ = envoi.send((chemin, dossier));
+        });
+    });
     ui.on_regler_force({
         let c = c.clone();
         move |v| c.borrow_mut().modifier_profil(|p, _| p.force = v)
@@ -326,6 +470,20 @@ pub fn lancer() {
 
     // Fenêtre ouverte seulement : suit les branchements et les choix faits
     // depuis le menu de l'icône.
+    let choisis = slint::Timer::default();
+    choisis.start(slint::TimerMode::Repeated, Duration::from_millis(200), {
+        let c = c.clone();
+        move || {
+            let mut c = c.borrow_mut();
+            // La liste apparaît sans attendre le tour de garde d'une seconde.
+            if c.ouverts.is_empty() {
+                c.afficher_ouverts();
+            }
+            while let Ok((chemin, dossier)) = recu.try_recv() {
+                c.ajouter_regle(chemin, dossier);
+            }
+        }
+    });
     let suivi = slint::Timer::default();
     suivi.start(slint::TimerMode::Repeated, Duration::from_secs(1), {
         let c = c.clone();
@@ -338,6 +496,7 @@ pub fn lancer() {
                 c.reglages = r;
             }
             c.afficher();
+            c.afficher_ouverts();
         }
     });
     if let Err(e) = ui.run() {
@@ -425,12 +584,41 @@ mod tests {
         ui.show().unwrap();
 
         let parti = nomme("Casque (Casque Bluetooth)");
+        let console = |nom: &str| nomme(&format!("{nom} (Console de streaming)"));
+        let vue_regles = Vue {
+            sorties: ["Système", "Jeu", "Chat", "Musique"].map(console).into(),
+            entrees: vec![console("Micro")],
+            ..Default::default()
+        };
+        let regle = |nom: &str, chemin: &str, dossier: bool, sortie: usize, micro: bool| Regle {
+            nom: nom.into(),
+            chemin: chemin.into(),
+            dossier,
+            sortie: Some(vue_regles.sorties[sortie].clone()),
+            micro: micro.then(|| vue_regles.entrees[0].clone()),
+        };
+        let regles = [
+            regle("Bibliothèque de jeux", r"D:\Jeux", true, 1, false),
+            regle("Navigateur", r"C:\Program Files\Navigateur\navigateur.exe", false, 3, false),
+            regle("Appels", r"C:\Program Files\Appels\appels.exe", false, 2, true),
+        ];
+        let ouverts = [("Lecteur de musique", "lecteur", true), ("Montage vidéo", "montage", true), ("Bloc de notes", "notes", false)];
+        let ouverts: Vec<LigneLogiciel> = ouverts
+            .iter()
+            .map(|(nom, f, son)| LigneLogiciel { nom: (*nom).into(), chemin: format!(r"C:\Program Files\{f}\{f}.exe").into(), son: *son })
+            .collect();
+        ui.set_ouverts(ModelRc::new(VecModel::from(ouverts)));
         // Nom, taille de la fenêtre, mode forcé, appareil absent.
-        for (vue, l, h, force, absent) in [
-            ("profil", 880u32, 550u32, false, false),
-            ("absent", 880, 550, false, true),
-            ("entiere", 880, 770, true, false),
+        for (vue, l, h, force, absent, avec_regles, ajout) in [
+            ("profil", 880u32, 550u32, false, false, false, false),
+            ("absent", 880, 550, false, true, false, false),
+            ("entiere", 880, 960, true, false, false, false),
+            ("logiciels", 880, 848, false, false, true, false),
+            ("ajout", 880, 1330, false, false, false, true),
         ] {
+            let lignes: Vec<LigneRegle> = if avec_regles { regles.iter().map(|r| ligne_de_regle(r, &vue_regles)).collect() } else { Vec::new() };
+            ui.set_regles(ModelRc::new(VecModel::from(lignes)));
+            ui.set_ajout(ajout);
             profils(0, force);
             remplir([&sorties[0], if absent { &parti } else { &sorties[1] }, &entrees[0], &entrees[0]]);
             let (lp, hp) = ((l as f32 * ECHELLE) as u32, (h as f32 * ECHELLE) as u32);

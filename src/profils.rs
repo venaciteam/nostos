@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::regles::Sens;
+
 /// Autre dossier de réglages, pour les essais.
 const DOSSIER_ESSAI: &str = "NOSTOS_DONNEES";
 
@@ -41,6 +43,34 @@ pub struct Appareil {
     pub nom: String,
 }
 
+/// Un logiciel, ou tous ceux d'un dossier, et ses appareils.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Regle {
+    pub nom: String,
+    pub chemin: String,
+    pub dossier: bool,
+    /// `None` : ne pas toucher à ce réglage.
+    pub sortie: Option<Appareil>,
+    pub micro: Option<Appareil>,
+}
+
+impl Regle {
+    pub fn appareil(&self, sens: Sens) -> Option<&Appareil> {
+        match sens {
+            Sens::Sortie => self.sortie.as_ref(),
+            Sens::Micro => self.micro.as_ref(),
+        }
+    }
+
+    pub fn regler(&mut self, sens: Sens, appareil: Option<Appareil>) {
+        *match sens {
+            Sens::Sortie => &mut self.sortie,
+            Sens::Micro => &mut self.micro,
+        } = appareil;
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profil {
@@ -51,6 +81,7 @@ pub struct Profil {
     pub micro: Option<Appareil>,
     pub micro_com: Option<Appareil>,
     pub force: bool,
+    pub logiciels: Vec<Regle>,
 }
 
 impl Profil {
@@ -129,18 +160,22 @@ impl Reglages {
         self.enregistrer_dans(&fichier())
     }
 
-    /// Écrit à côté puis renomme : une coupure ne laisse jamais un fichier à moitié écrit.
     pub fn enregistrer_dans(&self, fichier: &Path) -> std::io::Result<()> {
-        if let Some(d) = fichier.parent() {
-            std::fs::create_dir_all(d)?;
-        }
-        let provisoire = fichier.with_extension("json.tmp");
-        let mut f = std::fs::File::create(&provisoire)?;
-        f.write_all(&serde_json::to_vec_pretty(self)?)?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&provisoire, fichier)
+        ecrire(fichier, &serde_json::to_vec_pretty(self)?)
     }
+}
+
+/// Écrit à côté puis renomme : une coupure ne laisse jamais un fichier à moitié écrit.
+pub fn ecrire(fichier: &Path, octets: &[u8]) -> std::io::Result<()> {
+    if let Some(d) = fichier.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let provisoire = fichier.with_extension("json.tmp");
+    let mut f = std::fs::File::create(&provisoire)?;
+    f.write_all(octets)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&provisoire, fichier)
 }
 
 pub fn dossier() -> PathBuf {
@@ -176,6 +211,13 @@ mod tests {
                 nom: "Bureau".into(),
                 sortie: Some(Appareil { id: "{0.0.0}.{a}".into(), nom: "Écran (NVIDIA)".into() }),
                 force: true,
+                logiciels: vec![Regle {
+                    nom: "Jeux".into(),
+                    chemin: r"D:\Jeux".into(),
+                    dossier: true,
+                    sortie: Some(Appareil { id: "{0.0.0}.{b}".into(), nom: "Game".into() }),
+                    micro: None,
+                }],
                 ..Default::default()
             }],
             messages: false,
@@ -199,6 +241,8 @@ mod tests {
         std::fs::write(&f, r#"{"profils":[{"nom":"A","couleur":3}],"actif":7}"#).unwrap();
         let Lecture::Lus(lu) = Reglages::lire_dans(&f) else { panic!("illisible") };
         assert_eq!((lu.actif, lu.messages, lu.mises_a_jour), (0, true, true));
+        // Profil d'une version sans règles par logiciel.
+        assert!(lu.profils[0].logiciels.is_empty());
         std::fs::remove_dir_all(f.parent().unwrap()).unwrap();
     }
 }
