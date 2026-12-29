@@ -583,11 +583,10 @@ fn examiner_regles_pour(e: &mut Etat, motif: Motif, vue: &Vue) {
     let Some(audio) = &e.audio else { return };
     let (nom, force, regles) =
         e.reglages.profil().map(|p| (p.nom.clone(), p.force, p.logiciels.clone())).unwrap_or_default();
-    if regles.is_empty() {
+    // Sans règle, il peut rester un réglage à retirer d'un logiciel encore fermé.
+    if regles.is_empty() && e.affectations.est_vide() {
         e.oreilles.fermer();
-        if e.affectations.est_vide() {
-            return;
-        }
+        return;
     } else {
         let adresse = e.fenetre.0 as isize;
         e.oreilles.suivre(audio.enumerateur(), vue, move || poster(adresse, MSG_SON, 0));
@@ -611,10 +610,7 @@ fn examiner_regles_pour(e: &mut Etat, motif: Motif, vue: &Vue) {
         let resultat = match &geste {
             Geste::Poser { numero, pose, .. } => affectations::poser(*numero, pose),
             Geste::Retirer { numero, pose } => affectations::retirer(*numero, pose.sens),
-            Geste::Oublier { pose } => {
-                affectations::oublier(pose);
-                Ok(())
-            }
+            Geste::Oublier { .. } => Ok(()),
         };
         match resultat {
             Ok(()) => {
@@ -670,7 +666,7 @@ fn decrire_geste(geste: &Geste, vue: &Vue) -> String {
             (pose, appareils.iter().find(|a| a.id == pose.id).map_or(pose.id.clone(), |a| a.nom.clone()))
         }
         Geste::Retirer { pose, .. } => (pose, "appareil par défaut".into()),
-        Geste::Oublier { pose } => (pose, "réglage effacé, logiciel fermé".into()),
+        Geste::Oublier { pose } => (pose, "choix fait dans Windows, laissé".into()),
     };
     let fichier = pose.chemin.rsplit('\\').next().unwrap_or_default();
     format!("{fichier}, {} → {suite}", if pose.sens == Sens::Sortie { "sortie" } else { "micro" })
@@ -678,9 +674,19 @@ fn decrire_geste(geste: &Geste, vue: &Vue) -> String {
 
 /// Désinstallation : Windows ne garde plus rien de ce que Nostos a posé.
 pub fn rendre_les_logiciels() {
-    Affectations::lire().poses().iter().for_each(|p| {
-        affectations::oublier(p);
-    });
+    let a_rendre = Affectations::lire();
+    crate::ouvrir_com(windows::Win32::System::Com::COINIT_MULTITHREADED);
+    if let Ok(audio) = Audio::ouvrir()
+        && let Ok(vue) = audio.vue()
+    {
+        let usages = affectations::usages(audio.enumerateur(), &vue);
+        for geste in a_rendre.examiner(&[], false, &vue, &usages, Motif::Appliquer) {
+            if let Geste::Retirer { numero, pose } = geste {
+                let _ = affectations::retirer(numero, pose.sens);
+            }
+        }
+    }
+    a_rendre.poses().iter().for_each(affectations::oublier);
 }
 
 /// Règles du profil, et ce que Windows garde pour les logiciels ouverts (`--etat`).

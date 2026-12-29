@@ -64,7 +64,7 @@ pub enum Geste {
     },
     /// Le logiciel est ouvert : il revient à l'appareil par défaut.
     Retirer { numero: u32, pose: Pose },
-    /// Le logiciel est fermé : Windows ne doit plus rien lui garder.
+    /// Changé depuis dans Windows : ce choix n'est plus celui de Nostos, il n'y touche plus.
     Oublier { pose: Pose },
 }
 
@@ -128,27 +128,16 @@ impl Affectations {
             let pose = Pose { chemin: u.chemin.clone(), sens: u.sens, id: cible };
             gestes.push(Geste::Poser { numero: u.numero, pose, reprise });
         }
-        for p in &self.poses {
-            if usages.iter().any(|u| u.sens == p.sens && memes(&u.chemin, &p.chemin)) {
-                continue;
-            }
-            let garde = regle_de(regles, &p.chemin).and_then(|r| r.appareil(p.sens)).is_some_and(|voulu| {
-                match trouver(voulu, p.sens.presents(vue)) {
-                    Some(id) => id == p.id,
-                    // Appareil de la règle absent : rien ne permet de dire que la pose est dépassée.
-                    None => true,
-                }
-            });
-            if !garde {
-                gestes.push(Geste::Oublier { pose: p.clone() });
-            }
-        }
+        // Un logiciel fermé ne se règle pas : Windows refuse, et garde en mémoire ce qu'il avait,
+        // même effacé du registre. Sa pose reste donc notée, et tout se remet en ordre dès qu'il
+        // se sert du son.
         gestes
     }
 
     pub fn lire() -> Affectations {
-        let poses = std::fs::read(fichier()).ok().and_then(|o| serde_json::from_slice(&o).ok()).unwrap_or_default();
-        Affectations { poses }
+        let poses: Vec<Pose> = std::fs::read(fichier()).ok().and_then(|o| serde_json::from_slice(&o).ok()).unwrap_or_default();
+        // Logiciels désinstallés, ou anciennes versions : plus rien à retirer.
+        Affectations { poses: poses.into_iter().filter(|p| Path::new(&p.chemin).exists()).collect() }
     }
 
     pub fn enregistrer(&self) -> std::io::Result<()> {
@@ -317,8 +306,6 @@ mod tests {
         let v = Vue { sorties: vec![Appareil { id: "neuf".into(), nom: "Appareil ancien".into() }], ..Default::default() };
         let a = avec(&[pose(JEU, "ancien")]);
         assert_eq!(a.examiner(&r, false, &v, &[usage(JEU, None)], Motif::Changement), poser(JEU, "neuf", false));
-        // Fermé : ce que Windows garde ne vise plus rien.
-        assert_eq!(a.examiner(&r, false, &v, &[], Motif::Changement), [Geste::Oublier { pose: pose(JEU, "ancien") }]);
     }
 
     #[test]
@@ -350,7 +337,10 @@ mod tests {
         let a = avec(&[pose(JEU, "jeu"), pose(DISCORD, "chat")]);
         let gestes = a.examiner(&[], false, &v, &[usage(JEU, Some("jeu")), usage("C:\\autre.exe", Some("chat"))], Motif::Appliquer);
         // « autre.exe » a été réglé dans Windows : il n'est pas touché.
-        assert_eq!(gestes, [Geste::Retirer { numero: 7, pose: pose(JEU, "jeu") }, Geste::Oublier { pose: pose(DISCORD, "chat") }]);
+        assert_eq!(gestes, [Geste::Retirer { numero: 7, pose: pose(JEU, "jeu") }]);
+        // Discord était fermé : il revient par défaut dès qu'il se sert du son.
+        let gestes = a.examiner(&[], false, &v, &[usage(DISCORD, Some("chat"))], Motif::Changement);
+        assert_eq!(gestes, [Geste::Retirer { numero: 7, pose: pose(DISCORD, "chat") }]);
         // Changé à la main depuis : le choix fait dans Windows reste.
         let gestes = avec(&[pose(JEU, "jeu")]).examiner(&[], false, &v, &[usage(JEU, Some("chat"))], Motif::Appliquer);
         assert_eq!(gestes, [Geste::Oublier { pose: pose(JEU, "jeu") }]);

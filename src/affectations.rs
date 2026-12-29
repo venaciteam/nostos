@@ -320,7 +320,7 @@ pub fn chemin_du_programme(numero: u32) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Logiciels fermés
+// Désinstallation
 // ---------------------------------------------------------------------------
 
 /// Là où Windows garde l'appareil de chaque logiciel.
@@ -373,12 +373,12 @@ impl Drop for Cle {
     }
 }
 
-/// Efface ce que Windows garde pour un logiciel fermé, seulement si c'est encore
-/// ce que Nostos a posé. Faux si le logiciel n'a pas été trouvé.
-pub fn oublier(pose: &Pose) -> bool {
-    let Some(racine) = Cle::ouvrir(HKEY_CURRENT_USER, CLE, KEY_READ | KEY_WRITE) else { return false };
+/// Désinstallation : efface ce que Windows garde pour un logiciel fermé, si c'est
+/// encore ce que Nostos a posé. Windows en a une copie en mémoire : cela ne vaut
+/// au mieux qu'après un redémarrage.
+pub fn oublier(pose: &Pose) {
+    let Some(racine) = Cle::ouvrir(HKEY_CURRENT_USER, CLE, KEY_READ | KEY_WRITE) else { return };
     let disques = disques();
-    let mut trouve = false;
     for nom in racine.noms(false) {
         let nom = large(&nom);
         let Some(cle) = Cle::ouvrir(racine.0, PCWSTR(nom.as_ptr()), KEY_READ | KEY_WRITE) else { continue };
@@ -386,7 +386,6 @@ pub fn oublier(pose: &Pose) -> bool {
         if !chemin.is_some_and(|c| c.to_lowercase() == pose.chemin.to_lowercase()) {
             continue;
         }
-        trouve = true;
         for valeur in cle.noms(true) {
             let vise = cle.texte(&valeur).and_then(|t| identifiant(&t, pose.sens));
             if vise.as_deref() == Some(pose.id.as_str()) {
@@ -402,7 +401,6 @@ pub fn oublier(pose: &Pose) -> bool {
             let _ = unsafe { RegDeleteKeyW(racine.0, PCWSTR(nom.as_ptr())) };
         }
     }
-    trouve
 }
 
 #[cfg(test)]
