@@ -119,9 +119,10 @@ impl Affectations {
                 continue;
             }
             let reprise = posee.is_some_and(|p| p.id == cible);
-            // Un autre appareil choisi dans Windows après Nostos : c'est la personne. Un réglage
-            // simplement disparu, lui, a été perdu par Windows.
-            let a_la_main = reprise && u.actuel.is_some() && motif == Motif::Changement;
+            // Même logiciel, même appareil, et pourtant changé depuis Nostos : c'est la personne, y
+            // compris quand elle choisit « Par défaut » (rien n'est alors gardé). Ce que Windows perd
+            // tout seul se voit autrement : un autre chemin, un autre identifiant, un branchement.
+            let a_la_main = reprise && motif == Motif::Changement;
             if a_la_main && !force {
                 continue;
             }
@@ -327,8 +328,11 @@ mod tests {
         assert_eq!(a.examiner(&r, true, &v, &u, Motif::Changement), poser(JEU, "jeu", true));
         assert_eq!(a.examiner(&r, false, &v, &u, Motif::Appliquer), poser(JEU, "jeu", true));
         assert_eq!(a.examiner(&r, false, &v, &u, Motif::Branchement), poser(JEU, "jeu", true));
-        // Disparu, et non changé : perdu par Windows.
-        assert_eq!(a.examiner(&r, false, &v, &[usage(JEU, None)], Motif::Changement), poser(JEU, "jeu", true));
+        // « Par défaut » choisi dans le mélangeur de Windows : respecté aussi.
+        let u = [usage(JEU, None)];
+        assert!(a.examiner(&r, false, &v, &u, Motif::Changement).is_empty());
+        assert_eq!(a.examiner(&r, true, &v, &u, Motif::Changement), poser(JEU, "jeu", true));
+        assert_eq!(a.examiner(&r, false, &v, &u, Motif::Branchement), poser(JEU, "jeu", true));
     }
 
     #[test]
