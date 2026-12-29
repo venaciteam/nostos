@@ -17,7 +17,7 @@ Windows change parfois tout seul la sortie audio ou le micro par défaut : au d�
 
 *Nostos* : en grec ancien, le retour chez soi, celui d'Ulysse dans l'Odyssée.
 
-![Réglages de Nostos : à gauche, quatre profils ; à droite, la sortie audio, la sortie de communication, le micro et le micro de communication du profil « Bureau »](docs/captures/reglages.png)
+![Réglages de Nostos : à gauche, quatre profils ; à droite, la sortie audio, la sortie de communication, le micro et le micro de communication du profil « Bureau », puis la partie « Logiciels »](docs/captures/reglages.png)
 
 ![Partie « Logiciels » d'un profil : une bibliothèque de jeux, un navigateur et une appli d'appels, chacun avec sa sortie et son micro](docs/captures/logiciels.png)
 
