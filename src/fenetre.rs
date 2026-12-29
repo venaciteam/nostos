@@ -613,7 +613,7 @@ mod tests {
             ("profil", 880u32, 550u32, false, false, false, false),
             ("absent", 880, 550, false, true, false, false),
             ("entiere", 880, 960, true, false, false, false),
-            ("logiciels", 880, 1330, false, false, true, false),
+            ("logiciels", 880, 848, false, false, true, false),
             ("ajout", 880, 1330, false, false, false, true),
         ] {
             let lignes: Vec<LigneRegle> = if avec_regles { regles.iter().map(|r| ligne_de_regle(r, &vue_regles)).collect() } else { Vec::new() };
