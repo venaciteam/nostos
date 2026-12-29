@@ -227,6 +227,7 @@ mod tests {
             micro: Some(app("mic", "Micro (Console Chat)")),
             micro_com: None,
             force,
+            ..Default::default()
         }
     }
 

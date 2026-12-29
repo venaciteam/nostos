@@ -9,6 +9,8 @@
 
 #![windows_subsystem = "windows"]
 
+#[allow(non_snake_case)]
+mod affectations;
 mod appli;
 #[allow(non_snake_case)]
 mod audio;
@@ -16,10 +18,12 @@ mod demarrage;
 mod diffusion;
 mod fenetre;
 mod journal;
+mod logiciels;
 mod maj;
 mod moteur;
 mod notification;
 mod profils;
+mod regles;
 mod textes;
 
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
@@ -57,6 +61,7 @@ fn main() {
         .on_before_uninstall_fast_callback(|_| {
             demarrage::regler(false);
             notification::desinscrire();
+            appli::rendre_les_logiciels();
         })
         .on_restarted(|_| relance_par_maj = true)
         .run();
@@ -124,6 +129,7 @@ fn etat() {
         let genre = if audio.virtuel(&a.id) { " (virtuel)" } else { "" };
         println!("    {}{genre} : {}", a.nom, noms.join(", "));
     }
+    print!("{}", appli::decrire_regles(&audio, &vue, &reglages));
     let laissees = appli::places_laissees(&audio, &vue, &reglages);
     if !laissees.is_empty() {
         println!("Laissé à un autre logiciel");

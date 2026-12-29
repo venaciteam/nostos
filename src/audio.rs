@@ -76,6 +76,10 @@ impl Audio {
         Ok(())
     }
 
+    pub fn enumerateur(&self) -> &IMMDeviceEnumerator {
+        &self.enumerateur
+    }
+
     pub fn vue(&self) -> Result<Vue> {
         let mut vue = Vue { sorties: self.lister(eRender)?, entrees: self.lister(eCapture)?, ..Default::default() };
         for place in Place::TOUTES {
@@ -210,7 +214,7 @@ fn roles(place: Place) -> &'static [ERole] {
 }
 
 /// Texte alloué par Windows : copié puis libéré.
-unsafe fn reprendre(texte: PWSTR) -> String {
+pub unsafe fn reprendre(texte: PWSTR) -> String {
     unsafe {
         let copie = texte.to_string().unwrap_or_default();
         CoTaskMemFree(Some(texte.0 as *const c_void));
